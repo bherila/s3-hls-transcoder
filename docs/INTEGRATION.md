@@ -245,6 +245,165 @@ bucket and it writes `image-mappings/<source-key>.json` with a `pdqHash` field
 for near-duplicate detection. It computes hashes only — every duplicate decision
 stays in your app. See the [repository README](../README.md#workers).
 
+## 7. Planned: scene analysis and frame extraction
+
+> **Status: designed, not implemented.** Nothing in this section exists yet, and
+> none of it is in [SPEC.md](../SPEC.md). Both features are opt-in: a deployment
+> that does not enable them sees no change in behavior or output. The first
+> consumer's design is vora's `docs/media/video-annotations.md`.
+
+Two additions help an app annotate long videos: **scene analysis**, which
+suggests chapter starts, and **frame extraction**, which produces an exact still
+of one frame on request. Both write into the content's own `by-id/<contentId>/`
+directory, so the cleanup pass removes them with the rest of the output and
+identical sources share them.
+
+Find both through `hlsRoot`'s directory, as with `metadata.json`. The paths
+below are relative to that directory.
+
+### Scene analysis (`cmd/transcoder`)
+
+Enabled with `SCENE_ANALYSIS=true`. After fingerprinting, the transcoder makes
+one extra decode pass over the local source at 180 px short edge, running
+ffmpeg's `scdet` (hard cuts) and `blackdetect` (black gaps) filters. On
+camcorder tapes, every recording stop and start is a hard cut.
+
+It writes, in this order:
+
+1. `scenes/<ms>.jpg`: a 180 px short-edge JPEG (about 8 KB) of the first frame
+   after each cut scoring at least `SCENE_THUMBNAIL_THRESHOLD`, and of the first
+   frame after each black segment;
+2. `scenes.json`;
+3. `metadata.json`, last, with a pointer to the analysis. The pointer is the
+   commit marker: if it is present, everything it names exists.
+
+```json
+{
+  "schema": 1,
+  "contentId": "sha256:f7c3bcc0...",
+  "detector": {
+    "name": "ffmpeg-scdet",
+    "version": 1,
+    "threshold": 8,
+    "thumbnailThreshold": 20,
+    "analysisShortEdge": 180
+  },
+  "generatedAt": "2026-12-01T10:41:02.123Z",
+  "durationMs": 3712400,
+  "cuts": [{ "ms": 754287, "score": 41.2, "thumbnail": "scenes/754287.jpg" }],
+  "blackSegments": [{ "startMs": 1203100, "endMs": 1205000, "thumbnail": "scenes/1205000.jpg" }],
+  "truncated": false
+}
+```
+
+- `cuts` holds every cut scoring at least `threshold` (0–100), sorted by `ms`.
+  Cuts less than 500 ms apart merge into the strongest one, because tape noise
+  produces bursts. Choosing which cuts to show, and how far apart, is the app's
+  job; the low threshold leaves room to tune that without re-analysis.
+- `thumbnail` is present only for cuts that got one.
+- Bounds: at most 5,000 cuts and 500 thumbnails per content. `truncated` is
+  true if the cuts limit was hit; the strongest are kept.
+- Times are integer milliseconds on the playback timeline: 0 is the first
+  presented video frame, which is what hls.js reports as `currentTime` 0.
+  Suggestions are accurate to within one frame.
+
+`metadata.json` gains:
+
+```json
+{
+  "source": { "frameRate": "30000/1001" },
+  "analysis": { "scenes": { "key": "scenes.json", "detectorVersion": 1 } }
+}
+```
+
+`source.frameRate` is the probed average frame rate as a rational. It is written
+for every new encode, with or without scene analysis, so players can step one
+frame at a time.
+
+**Backfill.** Content transcoded before analysis was enabled is a mapping-cache
+hit and would never be revisited. With `SCENE_BACKFILL=true`, a cache hit whose
+`metadata.json` lacks `analysis.scenes`, or has an older `detectorVersion`, is
+analysed in place:
+
+- under the per-video lease, so it never races a re-encode;
+- reading the source through a presigned URL, without downloading it first;
+- at most `SCENE_BACKFILL_MAX_PER_RUN` contents per run (default 5), using only
+  budget left after new and changed sources;
+- once per content ID, however many sources map to it.
+
+Re-encoding content with analysis enabled regenerates its scene files.
+
+| Variable                     | Default | Meaning                                |
+| ---------------------------- | ------- | -------------------------------------- |
+| `SCENE_ANALYSIS`             | `false` | Analyse scenes for new encodes         |
+| `SCENE_THRESHOLD`            | `8`     | Lowest `scdet` score recorded as a cut |
+| `SCENE_THUMBNAIL_THRESHOLD`  | `20`    | Lowest score that gets a thumbnail     |
+| `SCENE_BACKFILL`             | `false` | Analyse previously encoded content     |
+| `SCENE_BACKFILL_MAX_PER_RUN` | `5`     | Backfill contents per run              |
+
+### Frame extraction (`cmd/framegrabber`)
+
+A sibling worker, set up like `cmd/imagehasher`, that extracts one exact frame
+on request. It holds its own lock (`.framegrabber.lock`), not the transcoder's,
+so a request never waits behind a long transcode.
+
+**Request.** The app writes an object to its **source** bucket, which it owns
+(rule 1):
+
+```
+frame-requests/<contentId>/<ms>.json
+{ "contentId": "sha256:f7c3bcc0...", "ms": 754287, "requestedAt": "2026-12-01T10:41:02Z" }
+```
+
+The key is authoritative; the body is informational. The prefix is
+`FRAME_REQUEST_PREFIX` (default `frame-requests/`). The transcoder ignores these
+objects, because they do not have a video extension. Wake the worker with
+`POST /wake` on `FRAMEGRABBER_WAKE_HTTP_ADDR` (authenticated by
+`WAKE_HTTP_TOKEN`), or let it poll.
+
+**Processing.** For each request whose frame does not exist yet, the worker:
+
+1. checks that the content's master playlist exists; requests for missing
+   content are reported as errors, not retried;
+2. picks the highest-resolution variant and the segment that contains `ms`;
+3. converts `ms` from the playback timeline to the stream's timestamps,
+   accounting for the stream's initial presentation-time offset;
+4. extracts the first frame whose presentation time is at or after `ms`.
+
+It reads only the HLS output, never the source, so the frame is exactly what
+players showed. It writes, in this order:
+
+- `frames/<ms>_thumb.jpg`: 240 px short edge;
+- `frames/<ms>.jpg`: full rendition resolution; its existence marks completion.
+
+On failure it writes `frames/<ms>.error.json` (`{ "error", "failedAt" }`).
+Requests are idempotent: an existing `frames/<ms>.jpg` makes one a no-op.
+
+**The app's side.** Poll for `frames/<ms>.jpg` or `frames/<ms>.error.json`.
+After seeing either, delete the request object; the worker never modifies the
+source bucket. A lifecycle rule on the request prefix is a sensible backstop.
+Content can be cleaned up while a frame is being extracted; the stray frame
+objects that leaves behind are caught by the defensive sweep planned in
+[FUTURE.md](../FUTURE.md#garbage-collection-of-unreferenced-by-id-directories).
+
+### Access
+
+Frames and scene files sit inside `by-id/<contentId>/`. If your app signs that
+whole prefix for players (§5), every viewer can also fetch them. Serve them
+through your own access checks instead, and restrict player signing to
+playlists and media segments, if frames must follow per-item visibility.
+
+### Acceptance clip
+
+Both features are validated against a generated clip with a frame counter
+burned in and hard cuts at known frame numbers: for example, three
+`testsrc2`/`color` sections at 30000/1001 fps, each with
+`drawtext=text='%{frame_num}'`, joined with the `concat` filter and encoded
+interlaced as well as progressive. Detected cuts must fall within one frame of
+the known cuts. A frame request for the `ms` at which a browser presents frame
+N must return an image showing N, checked with hls.js and with native Safari
+HLS.
+
 ## Checklist
 
 - [ ] Source keys end in a supported video extension, and uploads are atomic.
