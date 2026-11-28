@@ -502,3 +502,33 @@ func dominantChannel(t *testing.T, path string) string {
 	}
 	return "blue"
 }
+
+func TestFfmpegProducedNothingTellsEmptyRunsFromFailures(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "none.jpg")
+	written := filepath.Join(dir, "some.jpg")
+	if err := os.WriteFile(written, []byte{0xFF, 0xD8}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exitErr := exec.Command("sh", "-c", "exit 234").Run()
+	startErr := exec.Command(filepath.Join(dir, "no-such-binary")).Run()
+
+	cases := []struct {
+		name   string
+		err    error
+		stderr string
+		out    string
+		want   bool
+	}{
+		{"older ffmpeg: clean exit, no file", nil, "", missing, true},
+		{"newer ffmpeg: no packets", exitErr, "Could not open encoder before EOF\nNothing was written into output file, because at least one of its streams received no packets.", missing, true},
+		{"missing input", exitErr, "missing.mp4: No such file or directory", missing, false},
+		{"binary did not start", startErr, "", missing, false},
+		{"output written", exitErr, "received no packets", written, false},
+	}
+	for _, c := range cases {
+		if got := ffmpegProducedNothing(c.err, c.stderr, c.out); got != c.want {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+}

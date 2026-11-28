@@ -414,13 +414,46 @@ func extractFrameJPEG(ctx context.Context, input string, ms int64, out string, s
 	cmd := exec.CommandContext(ctx, findFfmpeg(), args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("ffmpeg frame extraction at %dms failed: %w\nstderr: %s", ms, err, tail(stderr.String(), 500))
-	}
-	if info, err := os.Stat(out); err != nil || info.Size() == 0 {
+	err := cmd.Run()
+	if ffmpegProducedNothing(err, stderr.String(), out) {
 		return fmt.Errorf("%w (%dms)", errNoFrame, ms)
 	}
+	if err != nil {
+		return fmt.Errorf("ffmpeg frame extraction at %dms failed: %w\nstderr: %s", ms, err, tail(stderr.String(), 500))
+	}
 	return nil
+}
+
+// ffmpegNothingDecoded are ffmpeg's messages for a run that decoded no frame
+// to encode. Some releases exit 0 and write nothing; newer ones (as on CI) exit
+// non-zero with one of these. Anything else, such as a missing input or a
+// process that never started, is a real failure.
+var ffmpegNothingDecoded = []string{
+	"received no packets",
+	"Output file is empty",
+	"Could not open encoder before EOF",
+	"does not contain any stream",
+}
+
+// ffmpegProducedNothing reports a run that wrote no output because nothing
+// decoded, as opposed to one that failed.
+func ffmpegProducedNothing(runErr error, stderr, out string) bool {
+	if info, err := os.Stat(out); err == nil && info.Size() > 0 {
+		return false
+	}
+	if runErr == nil {
+		return true
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(runErr, &exitErr) {
+		return false
+	}
+	for _, marker := range ffmpegNothingDecoded {
+		if strings.Contains(stderr, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // sceneAnalysisTimeout bounds one analysis so a pathological source cannot

@@ -411,11 +411,12 @@ func selectFrameJPEG(ctx context.Context, input string, target float64, out stri
 		"-q:v", strconv.Itoa(quality), out)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("ffmpeg frame selection failed: %w\nstderr: %s", err, tail(stderr.String(), 500))
-	}
-	if info, err := os.Stat(out); err != nil || info.Size() == 0 {
+	err := cmd.Run()
+	if ffmpegProducedNothing(err, stderr.String(), out) {
 		return unavailable("no frame at or after %.3fs", target)
+	}
+	if err != nil {
+		return fmt.Errorf("ffmpeg frame selection failed: %w\nstderr: %s", err, tail(stderr.String(), 500))
 	}
 	return nil
 }
