@@ -26,10 +26,12 @@ func newSceneBackfill(max int) *sceneBackfill {
 	return &sceneBackfill{max: max, seen: map[string]bool{}}
 }
 
-// noter returns the pairArgs.noteCached hook for one pair.
-func (b *sceneBackfill) noter(pairIndex int, destBucket string) func(SourceObject, SourceMapping) {
+// noter returns the pairArgs.noteCached hook for one pair. Candidates are
+// deduplicated per destination (endpoint and bucket) and content ID: two pairs
+// may use the same bucket name on different endpoints.
+func (b *sceneBackfill) noter(pairIndex int, dest BucketConfig) func(SourceObject, SourceMapping) {
 	return func(source SourceObject, m SourceMapping) {
-		key := destBucket + "\x00" + m.ContentID
+		key := normalizeEndpoint(dest.Endpoint) + "\x00" + dest.Bucket + "\x00" + m.ContentID
 		if b.seen[key] {
 			return
 		}
@@ -125,7 +127,7 @@ func backfillSceneAnalysis(ctx context.Context, a pairArgs, c sceneBackfillCandi
 			return false, true, ctx.Err()
 		}
 	}
-	if err := publishSceneAnalysis(ctx, a, c.contentID, localSource, md.Source.DurationSeconds, tempDir, md); err != nil {
+	if err := publishSceneAnalysis(ctx, a, c.contentID, localSource, md.Source.DurationSeconds, tempDir, bucketHLSGetter(a, c.contentID), md); err != nil {
 		return false, true, err
 	}
 	return true, true, nil

@@ -247,9 +247,10 @@ stays in your app. See the [repository README](../README.md#workers).
 
 ## 7. Scene analysis and frame extraction
 
-> **Status: scene analysis is implemented in the Go worker (`cmd/transcoder`;
-> [SPEC.md §6a](../SPEC.md#6a-scene-analysis-scene_analysis-scene_backfill)).
-> Frame extraction is designed, not implemented.** Both are opt-in: a
+> **Status: implemented in the Go workers.** Scene analysis runs in
+> `cmd/transcoder` ([SPEC.md §6a](../SPEC.md#6a-scene-analysis-scene_analysis-scene_backfill))
+> and frame extraction in `cmd/framegrabber`
+> ([SPEC.md §6b](../SPEC.md#6b-frame-extraction-cmdframegrabber)). Both are opt-in: a
 > deployment that does not enable them sees no change in behavior or output,
 > apart from `metadata.json` gaining `source.frameRate`. The first consumer's
 > design is vora's `docs/media/video-annotations.md`.
@@ -262,6 +263,14 @@ identical sources share them.
 
 Find both through `hlsRoot`'s directory, as with `metadata.json`. The paths
 below are relative to that directory.
+
+**Times.** Both features name a frame by `ms`, the floor of its **playback
+time** in milliseconds. A frame's playback time is its presentation time minus
+the stream's first decode time: exactly what hls.js reports as the
+`requestVideoFrameCallback` `mediaTime` (checked in Chromium). With x264's
+B-frame delay, the first frame shows at about 0.067 s, not 0. To show the frame
+named `ms`, seek to `ms + 1` milliseconds; seeking to `ms` itself can land just
+before the frame starts.
 
 ### Scene analysis (`cmd/transcoder`)
 
@@ -285,7 +294,7 @@ It writes, in this order:
   "contentId": "sha256:f7c3bcc0...",
   "detector": {
     "name": "ffmpeg-scdet",
-    "version": 1,
+    "version": 2,
     "threshold": 8,
     "thumbnailThreshold": 12,
     "analysisShortEdge": 180
@@ -305,16 +314,17 @@ It writes, in this order:
 - `thumbnail` is present only for cuts that got one.
 - Bounds: at most 5,000 cuts and 500 thumbnails per content. `truncated` is
   true if the cuts limit was hit; the strongest are kept.
-- Times are integer milliseconds on the playback timeline: 0 is the first
-  presented video frame, which is what hls.js reports as `currentTime` 0.
-  Suggestions are accurate to within one frame.
+- Times are on the playback timeline above: the worker measures the published
+  stream's lead (first presentation minus first decode time, on the top
+  rendition) and adds it to the source times it detects. A cut's `ms` names
+  the first frame of the new shot.
 
 `metadata.json` gains:
 
 ```json
 {
   "source": { "frameRate": "30000/1001" },
-  "analysis": { "scenes": { "key": "scenes.json", "detectorVersion": 1 } }
+  "analysis": { "scenes": { "key": "scenes.json", "detectorVersion": 2 } }
 }
 ```
 
@@ -371,12 +381,14 @@ objects, because they do not have a video extension. Wake the worker with
 
 **Processing.** For each request whose frame does not exist yet, the worker:
 
-1. checks that the content's master playlist exists; requests for missing
-   content are reported as errors, not retried;
-2. picks the highest-resolution variant and the segment that contains `ms`;
-3. converts `ms` from the playback timeline to the stream's timestamps,
-   accounting for the stream's initial presentation-time offset;
-4. extracts the first frame whose presentation time is at or after `ms`.
+1. reads the master playlist (missing content is reported as an error, not
+   retried) and picks the highest-resolution variant;
+2. fetches the init segment, the first segment (for the first decode time),
+   and the segments around `ms`;
+3. writes the first frame whose presentation time is at least the first decode
+   time plus `ms`, which is the frame a player shows at `ms + 1` milliseconds.
+
+The worker needs ffmpeg 5.1 or later (`-fps_mode`), as the Docker image ships.
 
 It reads only the HLS output, never the source, so the frame is exactly what
 players showed. It writes, in this order:
@@ -384,11 +396,16 @@ players showed. It writes, in this order:
 - `frames/<ms>_thumb.jpg`: 240 px short edge;
 - `frames/<ms>.jpg`: full rendition resolution; its existence marks completion.
 
-On failure it writes `frames/<ms>.error.json` (`{ "error", "failedAt" }`).
-Requests are idempotent: an existing `frames/<ms>.jpg` makes one a no-op.
+When the request cannot succeed (no such content, a time past the end, no
+frame decoded) it writes `frames/<ms>.error.json` (`{ "error", "failedAt" }`).
+Other failures are retried on the next run. Requests are idempotent: an
+existing `frames/<ms>.jpg` makes one a no-op, and so does an error marker newer
+than the request. To retry after an error, write the request again.
 
 **The app's side.** Poll for `frames/<ms>.jpg` or `frames/<ms>.error.json`.
-After seeing either, delete the request object; the worker never modifies the
+An error marker older than your current request belongs to an earlier attempt:
+ignore it (the worker deletes it when it retries). After seeing a frame or a
+current error, delete the request object; the worker never modifies the
 source bucket. A lifecycle rule on the request prefix is a sensible backstop.
 Content can be cleaned up while a frame is being extracted; the stray frame
 objects that leaves behind are caught by the defensive sweep planned in
@@ -401,16 +418,22 @@ whole prefix for players (§5), every viewer can also fetch them. Serve them
 through your own access checks instead, and restrict player signing to
 playlists and media segments, if frames must follow per-item visibility.
 
-### Acceptance clip
+### Acceptance checks
 
-Both features are validated against a generated clip with a frame counter
-burned in and hard cuts at known frame numbers: for example, three
-`testsrc2`/`color` sections at 30000/1001 fps, each with
-`drawtext=text='%{frame_num}'`, joined with the `concat` filter and encoded
-interlaced as well as progressive. Detected cuts must fall within one frame of
-the known cuts. A frame request for the `ms` at which a browser presents frame
-N must return an image showing N, checked with hls.js and with native Safari
-HLS.
+The Go tests transcode generated 29.97 fps clips with the production encoder
+settings:
+
+- a clip whose luma encodes each frame's number, to check that a request for
+  a frame's `ms` returns that frame, including on both sides of a segment
+  boundary and the very last frame;
+- a clip with hard cuts and a black gap at known frames, to check that each
+  cut is found and that requesting a cut's `ms` returns the first frame of the
+  new shot (and one frame earlier, the old shot).
+
+The timing rule itself was checked in Chromium with hls.js: frames shown at the
+`mediaTime` reported for 24 seeks, across segment boundaries and for a source
+with a 1.5 s start offset, matched the frames the worker returned for those
+times. Native Safari HLS has not been checked yet.
 
 ## Checklist
 

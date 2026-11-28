@@ -259,43 +259,46 @@ Each pair JSON object:
 
 **Overlap validation:** startup refuses to run if any source bucket shares endpoint + bucket name with any destination bucket, regardless of configured prefixes: output paths are bucket-global. Different endpoints with the same bucket name are _not_ overlap. Source-vs-source sharing is allowed. Destination buckets must be unique per run because mappings are stored under the destination bucket's global `mappings/` namespace.
 
-| Var                          | Required | Default              | Description                                                                   |
-| ---------------------------- | :------: | -------------------- | ----------------------------------------------------------------------------- |
-| `BUCKETS_CONFIG_FILE`        |    no    | —                    | Path to JSON file containing pair array                                       |
-| `BUCKETS_CONFIG`             |    no    | —                    | JSON literal containing pair array                                            |
-| `SOURCE_BUCKET`              |    †     | —                    | Source bucket name (single-pair fallback)                                     |
-| `SOURCE_ENDPOINT`            |    †     | —                    | S3 endpoint URL (R2: `https://<account>.r2.cloudflarestorage.com`)            |
-| `SOURCE_ACCESS_KEY_ID`       |    †     | —                    | Also acts as env-level fallback in BUCKETS_CONFIG                             |
-| `SOURCE_SECRET_ACCESS_KEY`   |    †     | —                    | Also env-level fallback                                                       |
-| `SOURCE_REGION`              |    no    | `auto`               |                                                                               |
-| `SOURCE_PREFIX`              |    no    | ``                   | Limit scan to this prefix (single-pair fallback only)                         |
-| `DEST_BUCKET`                |    †     | —                    |                                                                               |
-| `DEST_ENDPOINT`              |    †     | —                    |                                                                               |
-| `DEST_ACCESS_KEY_ID`         |    †     | —                    | Env-level fallback                                                            |
-| `DEST_SECRET_ACCESS_KEY`     |    †     | —                    | Env-level fallback                                                            |
-| `DEST_REGION`                |    no    | `auto`               |                                                                               |
-| `HLS_LADDER`                 |    no    | (built-in)           | JSON array overriding ABR ladder                                              |
-| `REENCODE_BELOW_VERSION`     |    no    | —                    | Re-encode outputs an older encoder laid out wrongly (see above)               |
-| `SCENE_ANALYSIS`             |    no    | `false`              | Go worker: write `scenes.json` + cut thumbnails for new encodes (SPEC §6a)    |
-| `SCENE_THRESHOLD`            |    no    | `8`                  | Lowest `scdet` score (0–100) recorded as a cut                                |
-| `SCENE_THUMBNAIL_THRESHOLD`  |    no    | `12`                 | Lowest cut score that gets a thumbnail                                        |
-| `SCENE_BACKFILL`             |    no    | `false`              | Go worker: also analyse previously encoded content, after each sweep          |
-| `SCENE_BACKFILL_MAX_PER_RUN` |    no    | `5`                  | Most contents backfilled per run                                              |
-| `MAX_RUNTIME_SECONDS`        |    no    | platform default     | Self-imposed runtime budget ceiling                                           |
-| `LOCK_TTL_MULTIPLIER`        |    no    | `1.5`                | Lock TTL = `MAX_RUNTIME × this`                                               |
-| `BUDGET_MULTIPLIER`          |    no    | `0.75`               | Budget = `MAX_RUNTIME × this`                                                 |
-| `PERCEPTUAL_THRESHOLD`       |    no    | `0.95`               | Similarity score required to log an advisory perceptual match                 |
-| `PERCEPTUAL_DRY_RUN`         |    no    | `false`              | Retained for compatibility; perceptual matches are always non-destructive     |
-| `CLEANUP_DELETED_SOURCES`    |    no    | `false`              | If `true`, run a refcount-aware orphan-mapping GC pass each invocation        |
-| `CLEANUP_DRY_RUN`            |    no    | `false`              | If `true`, cleanup pass logs without deleting                                 |
-| `MAX_CONCURRENCY`            |    no    | `1`                  | Reserved; Go workers process one source at a time across all pairs            |
-| `LOG_LEVEL`                  |    no    | `info`               | `debug` / `info` / `warn` / `error`                                           |
-| `POLL_FALLBACK_SECONDS`      |    no    | —                    | Run as a daemon: sweep cadence, and the safety net behind wake sources        |
-| `REDIS_URL`                  |    no    | —                    | Wake on `LPUSH` to `TRANSCODE_QUEUE` (see "Trigger modes")                    |
-| `TRANSCODE_QUEUE`            |    no    | `transcode:requests` | Redis list the worker blocks on                                               |
-| `WAKE_HTTP_ADDR`             |    no    | —                    | Listen address for the transcoder's HTTP wake endpoint, e.g. `:8787`          |
-| `IMAGEHASHER_WAKE_HTTP_ADDR` |    no    | —                    | Same, for `cmd/imagehasher` — separate so both workers can share one env file |
-| `WAKE_HTTP_TOKEN`            |    no    | —                    | Shared secret required by `POST /wake` when set                               |
+| Var                           | Required | Default              | Description                                                                   |
+| ----------------------------- | :------: | -------------------- | ----------------------------------------------------------------------------- |
+| `BUCKETS_CONFIG_FILE`         |    no    | —                    | Path to JSON file containing pair array                                       |
+| `BUCKETS_CONFIG`              |    no    | —                    | JSON literal containing pair array                                            |
+| `SOURCE_BUCKET`               |    †     | —                    | Source bucket name (single-pair fallback)                                     |
+| `SOURCE_ENDPOINT`             |    †     | —                    | S3 endpoint URL (R2: `https://<account>.r2.cloudflarestorage.com`)            |
+| `SOURCE_ACCESS_KEY_ID`        |    †     | —                    | Also acts as env-level fallback in BUCKETS_CONFIG                             |
+| `SOURCE_SECRET_ACCESS_KEY`    |    †     | —                    | Also env-level fallback                                                       |
+| `SOURCE_REGION`               |    no    | `auto`               |                                                                               |
+| `SOURCE_PREFIX`               |    no    | ``                   | Limit scan to this prefix (single-pair fallback only)                         |
+| `DEST_BUCKET`                 |    †     | —                    |                                                                               |
+| `DEST_ENDPOINT`               |    †     | —                    |                                                                               |
+| `DEST_ACCESS_KEY_ID`          |    †     | —                    | Env-level fallback                                                            |
+| `DEST_SECRET_ACCESS_KEY`      |    †     | —                    | Env-level fallback                                                            |
+| `DEST_REGION`                 |    no    | `auto`               |                                                                               |
+| `HLS_LADDER`                  |    no    | (built-in)           | JSON array overriding ABR ladder                                              |
+| `REENCODE_BELOW_VERSION`      |    no    | —                    | Re-encode outputs an older encoder laid out wrongly (see above)               |
+| `SCENE_ANALYSIS`              |    no    | `false`              | Go worker: write `scenes.json` + cut thumbnails for new encodes (SPEC §6a)    |
+| `SCENE_THRESHOLD`             |    no    | `8`                  | Lowest `scdet` score (0–100) recorded as a cut                                |
+| `SCENE_THUMBNAIL_THRESHOLD`   |    no    | `12`                 | Lowest cut score that gets a thumbnail                                        |
+| `SCENE_BACKFILL`              |    no    | `false`              | Go worker: also analyse previously encoded content, after each sweep          |
+| `SCENE_BACKFILL_MAX_PER_RUN`  |    no    | `5`                  | Most contents backfilled per run                                              |
+| `MAX_RUNTIME_SECONDS`         |    no    | platform default     | Self-imposed runtime budget ceiling                                           |
+| `LOCK_TTL_MULTIPLIER`         |    no    | `1.5`                | Lock TTL = `MAX_RUNTIME × this`                                               |
+| `BUDGET_MULTIPLIER`           |    no    | `0.75`               | Budget = `MAX_RUNTIME × this`                                                 |
+| `PERCEPTUAL_THRESHOLD`        |    no    | `0.95`               | Similarity score required to log an advisory perceptual match                 |
+| `PERCEPTUAL_DRY_RUN`          |    no    | `false`              | Retained for compatibility; perceptual matches are always non-destructive     |
+| `CLEANUP_DELETED_SOURCES`     |    no    | `false`              | If `true`, run a refcount-aware orphan-mapping GC pass each invocation        |
+| `CLEANUP_DRY_RUN`             |    no    | `false`              | If `true`, cleanup pass logs without deleting                                 |
+| `MAX_CONCURRENCY`             |    no    | `1`                  | Reserved; Go workers process one source at a time across all pairs            |
+| `LOG_LEVEL`                   |    no    | `info`               | `debug` / `info` / `warn` / `error`                                           |
+| `POLL_FALLBACK_SECONDS`       |    no    | —                    | Run as a daemon: sweep cadence, and the safety net behind wake sources        |
+| `REDIS_URL`                   |    no    | —                    | Wake on `LPUSH` to `TRANSCODE_QUEUE` (see "Trigger modes")                    |
+| `TRANSCODE_QUEUE`             |    no    | `transcode:requests` | Redis list the worker blocks on                                               |
+| `WAKE_HTTP_ADDR`              |    no    | —                    | Listen address for the transcoder's HTTP wake endpoint, e.g. `:8787`          |
+| `IMAGEHASHER_WAKE_HTTP_ADDR`  |    no    | —                    | Same, for `cmd/imagehasher` — separate so both workers can share one env file |
+| `FRAMEGRABBER_WAKE_HTTP_ADDR` |    no    | —                    | Same, for `cmd/framegrabber`                                                  |
+| `FRAME_QUEUE`                 |    no    | `frame:requests`     | Redis list `cmd/framegrabber` blocks on                                       |
+| `FRAME_REQUEST_PREFIX`        |    no    | `frame-requests/`    | Source-bucket prefix `cmd/framegrabber` scans (ignores `SOURCE_PREFIX`)       |
+| `WAKE_HTTP_TOKEN`             |    no    | —                    | Shared secret required by `POST /wake` when set                               |
 
 † Required when neither `BUCKETS_CONFIG_FILE` nor `BUCKETS_CONFIG` is set.
 
@@ -303,7 +306,7 @@ Each pair JSON object:
 
 ## Trigger modes
 
-The Go workers (`cmd/transcoder`, `cmd/imagehasher`) share one trigger loop (`core.Serve`), selected entirely by environment:
+The Go workers (`cmd/transcoder`, `cmd/imagehasher`, `cmd/framegrabber`) share one trigger loop (`core.Serve`), selected entirely by environment:
 
 | Mode         | Selected by                           | Behavior                                                                       |
 | ------------ | ------------------------------------- | ------------------------------------------------------------------------------ |

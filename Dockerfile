@@ -10,10 +10,15 @@ RUN go mod download
 COPY core ./core
 COPY cmd ./cmd
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    go build -trimpath -ldflags="-s -w" -o /out/transcoder ./cmd/transcoder
+    go build -trimpath -ldflags="-s -w" -o /out/transcoder ./cmd/transcoder && \
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
+    go build -trimpath -ldflags="-s -w" -o /out/framegrabber ./cmd/framegrabber
 
 FROM alpine:3.20
 RUN apk add --no-cache ffmpeg ca-certificates tini
 COPY --from=build /out/transcoder /usr/local/bin/transcoder
+# The frame worker needs the same ffmpeg; run it with
+# --entrypoint /sbin/tini <image> -- /usr/local/bin/framegrabber
+COPY --from=build /out/framegrabber /usr/local/bin/framegrabber
 # tini reaps zombies and forwards SIGTERM so docker stop / k8s drains cleanly.
 ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/transcoder"]

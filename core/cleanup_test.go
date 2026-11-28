@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -22,25 +23,32 @@ import (
 // cleanup pass makes: ListObjectsV2, GetObject, PutObject, DeleteObject and
 // DeleteObjects. Objects are keyed by "<bucket>/<key>".
 type cleanupS3Fake struct {
-	mu      sync.Mutex
-	objects map[string][]byte
-	deletes []string
-	gets    []string
+	mu       sync.Mutex
+	objects  map[string][]byte
+	modified map[string]time.Time
+	deletes  []string
+	gets     []string
 }
 
 func newCleanupS3Client(t *testing.T, fake *cleanupS3Fake) *s3.Client {
+	t.Helper()
+	return s3.New(s3.Options{
+		BaseEndpoint: aws.String(newCleanupS3Server(t, fake)),
+		Region:       "us-east-1",
+		Credentials:  credentials.NewStaticCredentialsProvider("AKID", "SECRET", ""),
+		UsePathStyle: true,
+	})
+}
+
+// newCleanupS3Server starts the fake and returns its endpoint URL.
+func newCleanupS3Server(t *testing.T, fake *cleanupS3Fake) string {
 	t.Helper()
 	if fake.objects == nil {
 		fake.objects = map[string][]byte{}
 	}
 	server := httptest.NewServer(http.HandlerFunc(fake.serveHTTP))
 	t.Cleanup(server.Close)
-	return s3.New(s3.Options{
-		BaseEndpoint: aws.String(server.URL),
-		Region:       "us-east-1",
-		Credentials:  credentials.NewStaticCredentialsProvider("AKID", "SECRET", ""),
-		UsePathStyle: true,
-	})
+	return server.URL
 }
 
 func (f *cleanupS3Fake) put(bucket, key string, v any) {
@@ -51,6 +59,10 @@ func (f *cleanupS3Fake) put(bucket, key string, v any) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.objects[bucket+"/"+key] = body
+	if f.modified == nil {
+		f.modified = map[string]time.Time{}
+	}
+	f.modified[bucket+"/"+key] = time.Now()
 }
 
 func (f *cleanupS3Fake) has(bucket, key string) bool {
@@ -126,6 +138,22 @@ func (f *cleanupS3Fake) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		res.KeyCount = len(res.Contents)
 		w.Header().Set("Content-Type", "application/xml")
 		_ = xml.NewEncoder(w).Encode(res)
+	case r.Method == http.MethodHead:
+		f.mu.Lock()
+		body, ok := f.objects[bucket+"/"+key]
+		modified := f.modified[bucket+"/"+key]
+		f.mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if modified.IsZero() {
+			modified = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		}
+		w.Header().Set("ETag", etagFor(body))
+		w.Header().Set("Last-Modified", modified.UTC().Format(http.TimeFormat))
+		w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+		w.WriteHeader(http.StatusOK)
 	case r.Method == http.MethodGet:
 		f.mu.Lock()
 		body, ok := f.objects[bucket+"/"+key]
@@ -141,6 +169,10 @@ func (f *cleanupS3Fake) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		f.mu.Lock()
 		f.objects[bucket+"/"+key] = body
+		if f.modified == nil {
+			f.modified = map[string]time.Time{}
+		}
+		f.modified[bucket+"/"+key] = time.Now()
 		f.mu.Unlock()
 		w.Header().Set("ETag", etagFor(body))
 		w.WriteHeader(http.StatusOK)

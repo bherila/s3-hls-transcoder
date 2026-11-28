@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,7 +27,7 @@ frame:2    pts:N/A  pts_time:N/A
 lavfi.scd.score=50
 `)
 	cuts := parseSceneCuts(printed)
-	want := []SceneCut{{Ms: 2002, Score: 15.63}, {Ms: 4004, Score: 9.77}}
+	want := []SceneCut{{Ms: 2002, Score: 15.63, sourceUs: 2_002_000}, {Ms: 4004, Score: 9.77, sourceUs: 4_004_000}}
 	if len(cuts) != len(want) {
 		t.Fatalf("cuts = %+v, want %+v", cuts, want)
 	}
@@ -42,19 +44,36 @@ something else
 [blackdetect @ 0x7f] black_start:0 black_end:0.5 black_duration:0.5
 [blackdetect @ 0x7f] black_start:9 black_end:9 black_duration:0`)
 	got := parseBlackSegments(stderr)
-	want := []BlackSegment{{StartMs: 0, EndMs: 500}, {StartMs: 4004, EndMs: 5005}}
+	want := []BlackSegment{{StartMs: 0, EndMs: 500, endUs: 500_000}, {StartMs: 4004, EndMs: 5005, startUs: 4_004_000, endUs: 5_005_000}}
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Fatalf("segments = %+v, want %+v", got, want)
 	}
 }
 
-func TestSecondsToMsFloorsWithoutLosingExactFrames(t *testing.T) {
-	// 60 frames at 30000/1001 is 2.002 s; float noise must not drop it to 2001.
-	if got := secondsToMs(60 * 1001.0 / 30000.0); got != 2002 {
-		t.Errorf("secondsToMs = %d, want 2002", got)
+func TestSecondsToUsFloorsWithoutLosingExactFrames(t *testing.T) {
+	// 60 frames at 30000/1001 is 2.002 s; float noise must not drop it below.
+	if got := secondsToUs(60 * 1001.0 / 30000.0); got != 2_002_000 {
+		t.Errorf("secondsToUs = %d, want 2002000", got)
 	}
-	if got := secondsToMs(1.0339); got != 1033 {
-		t.Errorf("secondsToMs = %d, want 1033", got)
+	if got := secondsToUs(1.0339999); got != 1_033_999 {
+		t.Errorf("secondsToUs = %d, want 1033999", got)
+	}
+}
+
+func TestShiftSceneTimesFloorsSourcePlusLeadOnce(t *testing.T) {
+	// At 24000/1001 fps frame 25 is at 1042.708 ms and a two-frame lead is
+	// 83.417 ms: 1126.125 ms on the playback timeline, so ms must be 1126
+	// (flooring each separately would give 1125, before the frame starts).
+	frame := 1001.0 / 24000.0
+	a := &SceneAnalysis{
+		Cuts:          []SceneCut{{Ms: 1042, sourceUs: secondsToUs(25 * frame)}},
+		BlackSegments: []BlackSegment{{StartMs: 0, EndMs: 1042, startUs: 0, endUs: secondsToUs(25 * frame)}},
+	}
+	if err := shiftSceneTimes(a, map[int64]bool{}, int64(math.Round(2*frame*1e6)), t.TempDir(), t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if a.Cuts[0].Ms != 1126 || a.BlackSegments[0].EndMs != 1126 || a.BlackSegments[0].StartMs != 83 {
+		t.Fatalf("shifted = %+v %+v", a.Cuts[0], a.BlackSegments[0])
 	}
 }
 
@@ -87,17 +106,21 @@ func TestCapSceneCutsKeepsTheStrongestInTimeOrder(t *testing.T) {
 }
 
 func TestSceneThumbnailPointsPrefersBlackEndsThenStrongCuts(t *testing.T) {
+	cut := func(ms int64, score float64) SceneCut { return SceneCut{Ms: ms, Score: score, sourceUs: ms * 1000} }
+	black := func(start, end int64) BlackSegment {
+		return BlackSegment{StartMs: start, EndMs: end, startUs: start * 1000, endUs: end * 1000}
+	}
 	a := &SceneAnalysis{
 		DurationMs:    10_000,
-		Cuts:          []SceneCut{{Ms: 1000, Score: 13}, {Ms: 2000, Score: 11}, {Ms: 3000, Score: 60}, {Ms: 5005, Score: 41}},
-		BlackSegments: []BlackSegment{{StartMs: 4004, EndMs: 5005}, {StartMs: 9500, EndMs: 10_000}},
+		Cuts:          []SceneCut{cut(1000, 13), cut(2000, 11), cut(3000, 60), cut(5005, 41)},
+		BlackSegments: []BlackSegment{black(4004, 5005), black(9500, 10_000)},
 	}
 	got := sceneThumbnailPoints(a, 12, 10)
-	want := []int64{1000, 3000, 5005}
+	want := []int64{1_000_000, 3_000_000, 5_005_000}
 	if strings.Join(int64s(got), ",") != strings.Join(int64s(want), ",") {
 		t.Fatalf("points = %v, want %v (a black end at the very end has no frame after it)", got, want)
 	}
-	if got := sceneThumbnailPoints(a, 12, 2); strings.Join(int64s(got), ",") != "3000,5005" {
+	if got := sceneThumbnailPoints(a, 12, 2); strings.Join(int64s(got), ",") != "3000000,5005000" {
 		t.Fatalf("capped points = %v, want black end then strongest cut", got)
 	}
 }
@@ -284,6 +307,8 @@ func TestSceneBackfillAnalysesOnlyContentThatNeedsIt(t *testing.T) {
 	fake.mu.Lock()
 	fake.objects["src/uploads/tape.mp4"] = body
 	fake.mu.Unlock()
+	// Backfill measures the playback lead from the already-published tree.
+	seedHLS(t, fake, "dest", contentID, transcodeForTest(t, clip))
 	fake.put("dest", MetadataKey(contentID), OutputMetadata{ContentID: contentID, EncoderVersion: Version, Source: MetadataSource{Width: 320, Height: 240, DurationSeconds: 7}})
 	// sha256:legacy has a mapping but predates metadata.json.
 
@@ -293,7 +318,7 @@ func TestSceneBackfillAnalysesOnlyContentThatNeedsIt(t *testing.T) {
 		logger: NewLogger(LevelError), sourceClient: client, destClient: client, lockTTLSeconds: 30,
 	}
 	backfill := newSceneBackfill(5)
-	note := backfill.noter(0, "dest")
+	note := backfill.noter(0, BucketConfig{Bucket: "dest"})
 	note(SourceObject{Key: "uploads/tape.mp4"}, SourceMapping{ContentID: contentID})
 	note(SourceObject{Key: "uploads/copy.mp4"}, SourceMapping{ContentID: contentID})
 	note(SourceObject{Key: "uploads/old.mp4"}, SourceMapping{ContentID: "sha256:legacy"})
@@ -352,7 +377,7 @@ func TestSceneBackfillSkipsReplacedSourcesAndRespectsTheLimit(t *testing.T) {
 		logger: NewLogger(LevelError), sourceClient: client, destClient: client, lockTTLSeconds: 30,
 	}
 	backfill := newSceneBackfill(1)
-	note := backfill.noter(0, "dest")
+	note := backfill.noter(0, BucketConfig{Bucket: "dest"})
 	note(SourceObject{Key: "a.mp4"}, SourceMapping{ContentID: "sha256:aaa"})
 	note(SourceObject{Key: "b.mp4"}, SourceMapping{ContentID: "sha256:bbb"})
 
@@ -385,5 +410,146 @@ func mustDecodeFake(t *testing.T, fake *cleanupS3Fake, bucket, key string, v any
 	}
 	if err := json.Unmarshal(body, v); err != nil {
 		t.Fatalf("decoding %s: %v", key, err)
+	}
+}
+
+func TestSceneBackfillKeepsCandidatesPerDestinationEndpoint(t *testing.T) {
+	b := newSceneBackfill(5)
+	a := b.noter(0, BucketConfig{Bucket: "hls", Endpoint: "https://one.example.com"})
+	c := b.noter(1, BucketConfig{Bucket: "hls", Endpoint: "https://two.example.com/"})
+	again := b.noter(2, BucketConfig{Bucket: "hls", Endpoint: "https://ONE.example.com/"})
+	for _, note := range []func(SourceObject, SourceMapping){a, c, again} {
+		note(SourceObject{Key: "x.mp4"}, SourceMapping{ContentID: "sha256:same"})
+	}
+	if len(b.candidates) != 2 || b.candidates[0].pairIndex != 0 || b.candidates[1].pairIndex != 1 {
+		t.Fatalf("candidates = %+v, want one per destination endpoint", b.candidates)
+	}
+}
+
+func TestSceneThumbnailsPropagateRealFailuresButSkipMissingFrames(t *testing.T) {
+	requireFfmpeg(t)
+	dir := t.TempDir()
+	clip := sceneTestClip(t, dir)
+
+	written, err := extractSceneThumbnails(context.Background(), clip, filepath.Join(dir, "past"), []int64{60_000_000})
+	if err != nil || len(written) != 0 {
+		t.Fatalf("a point past the end should just get no thumbnail: written=%v err=%v", written, err)
+	}
+
+	_, err = extractSceneThumbnails(context.Background(), filepath.Join(dir, "missing.mp4"), filepath.Join(dir, "broken"), []int64{1_000_000})
+	if err == nil || errors.Is(err, errNoFrame) {
+		t.Fatalf("an ffmpeg failure must be returned, got %v", err)
+	}
+}
+
+func transcodeForTest(t *testing.T, src string) string {
+	t.Helper()
+	probe, err := ProbeSource(context.Background(), src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "hls")
+	if err := TranscodeToHLS(context.Background(), TranscodeOptions{Input: src, OutputDir: out, MediaTag: "t", HasAudio: probe.HasAudio,
+		Ladder: computeEffectiveLadder(DefaultLadder, probe.Width, probe.Height, probe.BitrateKbps, probe.VideoCodec)}); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// TestSceneCutTimesNameTheFramePlayersShowAfterTheCut ties the two features
+// together: a cut's playback time, sent back as a frame request, yields the
+// first frame of the new shot, and one frame earlier yields the old shot.
+func TestSceneCutTimesNameTheFramePlayersShowAfterTheCut(t *testing.T) {
+	requireFfmpeg(t)
+	dir := t.TempDir()
+	clip := sceneTestClip(t, dir)
+	hls := transcodeForTest(t, clip)
+	lead, err := HLSPlaybackLead(context.Background(), localHLSGetter(hls), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lead <= 0 || lead > 0.2 {
+		t.Fatalf("lead = %v, want the encoder's B-frame delay", lead)
+	}
+	probe, _ := ProbeSource(context.Background(), clip)
+	out := filepath.Join(dir, "analysis")
+	a, err := AnalyzeScenes(context.Background(), SceneOptions{
+		Input: clip, ContentID: "sha256:test", DurationSeconds: probe.DurationSeconds,
+		Threshold: 8, ThumbnailThreshold: 12, PlaybackLeadSeconds: lead, OutputDir: out,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var redToBlue *SceneCut
+	for i := range a.Cuts {
+		if abs64(a.Cuts[i].Ms-2002-int64(math.Round(lead*1000))) <= 1 {
+			redToBlue = &a.Cuts[i]
+		}
+	}
+	if redToBlue == nil {
+		t.Fatalf("no red→blue cut shifted by the lead in %+v", a.Cuts)
+	}
+	if redToBlue.Thumbnail != "" {
+		if _, err := os.Stat(filepath.Join(out, redToBlue.Thumbnail)); err != nil {
+			t.Errorf("thumbnail %s not at its playback-time name: %v", redToBlue.Thumbnail, err)
+		}
+	}
+
+	after, err := ExtractHLSFrame(context.Background(), localHLSGetter(hls), redToBlue.Ms, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := ExtractHLSFrame(context.Background(), localHLSGetter(hls), redToBlue.Ms-34, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := dominantChannel(t, after.FullPath); got != "blue" {
+		t.Errorf("frame at the cut is %s, want the first blue frame", got)
+	}
+	if got := dominantChannel(t, before.FullPath); got != "red" {
+		t.Errorf("frame one frame before the cut is %s, want the last red frame", got)
+	}
+}
+
+func dominantChannel(t *testing.T, path string) string {
+	t.Helper()
+	out, err := exec.Command(findFfmpeg(), "-v", "error", "-i", path, "-vf", "scale=1:1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-").Output()
+	if err != nil || len(out) < 3 {
+		t.Fatalf("decoding %s: %v", path, err)
+	}
+	if out[0] > out[2] {
+		return "red"
+	}
+	return "blue"
+}
+
+func TestFfmpegProducedNothingTellsEmptyRunsFromFailures(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "none.jpg")
+	written := filepath.Join(dir, "some.jpg")
+	if err := os.WriteFile(written, []byte{0xFF, 0xD8}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exitErr := exec.Command("sh", "-c", "exit 234").Run()
+	startErr := exec.Command(filepath.Join(dir, "no-such-binary")).Run()
+
+	cases := []struct {
+		name   string
+		err    error
+		stderr string
+		out    string
+		want   bool
+	}{
+		{"older ffmpeg: clean exit, no file", nil, "", missing, true},
+		{"newer ffmpeg: no packets", exitErr, "Could not open encoder before EOF\nNothing was written into output file, because at least one of its streams received no packets.", missing, true},
+		{"missing input", exitErr, "missing.mp4: No such file or directory", missing, false},
+		{"binary did not start", startErr, "", missing, false},
+		{"output written", exitErr, "received no packets", written, false},
+	}
+	for _, c := range cases {
+		if got := ffmpegProducedNothing(c.err, c.stderr, c.out); got != c.want {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
 	}
 }
