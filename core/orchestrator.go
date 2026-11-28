@@ -26,6 +26,8 @@ type RunSummary struct {
 	DurationMs     int64 `json:"durationMs"`
 	PairsProcessed int   `json:"pairsProcessed"`
 	TotalPairs     int   `json:"totalPairs"`
+	// ScenesBackfilled counts contents given a scene analysis by SCENE_BACKFILL.
+	ScenesBackfilled int `json:"scenesBackfilled,omitempty"`
 }
 
 type processOutcome int
@@ -52,6 +54,9 @@ type pairArgs struct {
 	sourceClient   *s3.Client
 	destClient     *s3.Client
 	lockTTLSeconds float64
+	// noteCached, when set, records a mapping-cache hit as a scene-analysis
+	// backfill candidate, processed after the run's sweep (see sceneBackfill).
+	noteCached func(SourceObject, SourceMapping)
 }
 
 func processSource(ctx context.Context, a pairArgs, source SourceObject) (processOutcome, error) {
@@ -66,6 +71,7 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	if IsCachedMapping(existing, source.ETag, source.Size) {
 		if a.cfg.ReencodeBelowVersion == "" || !versionBelow(existing.EncoderVersion, a.cfg.ReencodeBelowVersion) {
 			a.logger.Debug("mapping cache hit", Fields{"sourceKey": source.Key})
+			a.noteCachedSource(source, *existing)
 			return outcomeCached, nil
 		}
 		stale, err := legacyOutputNeedsReencode(ctx, a, source, *existing)
@@ -73,6 +79,7 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 			return 0, err
 		}
 		if !stale {
+			a.noteCachedSource(source, *existing)
 			return outcomeCached, nil
 		}
 		a.logger.Info("re-encoding legacy output", Fields{"sourceKey": source.Key, "contentId": existing.ContentID, "encoderVersion": existing.EncoderVersion})
@@ -203,7 +210,7 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	}
 
 	// 13. Metadata + mapping.
-	md := OutputMetadata{ContentID: contentID, EncoderVersion: Version, EncodedAt: nowISO(), Source: MetadataSource{Width: probe.Width, Height: probe.Height, DurationSeconds: probe.DurationSeconds, BitrateKbps: probe.BitrateKbps}, Ladder: ladder}
+	md := OutputMetadata{ContentID: contentID, EncoderVersion: Version, EncodedAt: nowISO(), Source: MetadataSource{Width: probe.Width, Height: probe.Height, DurationSeconds: probe.DurationSeconds, BitrateKbps: probe.BitrateKbps, FrameRate: probe.FrameRate}, Ladder: ladder}
 	if err := WriteMetadata(ctx, a.destClient, dest, md); err != nil {
 		return 0, err
 	}
@@ -213,9 +220,57 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 		return 0, err
 	}
 	a.logger.Info("transcode complete", Fields{"sourceKey": source.Key, "contentId": contentID})
-
 	clearTombstone(ctx, a, source.Key)
+
+	// 14. Scene analysis, optional. The video is already playable; a failure
+	// here leaves it without suggestions (a later backfill can add them) and
+	// never fails the source.
+	if a.cfg.SceneAnalysis {
+		if err := publishSceneAnalysis(ctx, a, contentID, localSource, probe.DurationSeconds, tempDir, &md); err != nil && ctx.Err() == nil {
+			a.logger.Error("scene analysis failed; output published without it", Fields{"sourceKey": source.Key, "contentId": contentID, "error": err.Error()})
+		}
+	}
 	return outcomeTranscoded, nil
+}
+
+func (a pairArgs) noteCachedSource(source SourceObject, m SourceMapping) {
+	if a.noteCached != nil && m.ContentID != "" {
+		a.noteCached(source, m)
+	}
+}
+
+// publishSceneAnalysis analyses a local source and publishes its thumbnails,
+// then scenes.json, then metadata.json with the pointer, in that order.
+func publishSceneAnalysis(ctx context.Context, a pairArgs, contentID, localSource string, durationSeconds float64, workDir string, md *OutputMetadata) error {
+	dest := a.pair.Dest.Bucket
+	actx, cancel := context.WithTimeout(ctx, sceneAnalysisTimeout(durationSeconds))
+	defer cancel()
+	outDir := filepath.Join(workDir, "scene-analysis")
+	started := time.Now()
+	analysis, err := AnalyzeScenes(actx, SceneOptions{
+		Input: localSource, ContentID: contentID, DurationSeconds: durationSeconds,
+		Threshold: a.cfg.SceneThreshold, ThumbnailThreshold: a.cfg.SceneThumbnailThreshold,
+		OutputDir: outDir,
+	})
+	if err != nil {
+		return err
+	}
+	prefix := ByIDPrefix(contentID)
+	if _, err := UploadDirectory(ctx, a.destClient, dest, prefix+SceneThumbnailDir+"/", filepath.Join(outDir, SceneThumbnailDir), 8); err != nil {
+		return err
+	}
+	if err := putJSONObject(ctx, a.destClient, dest, prefix+SceneAnalysisKey, analysis); err != nil {
+		return err
+	}
+	md.Analysis = &OutputAnalysis{Scenes: &SceneAnalysisRef{Key: SceneAnalysisKey, DetectorVersion: SceneDetectorVersion}}
+	if err := WriteMetadata(ctx, a.destClient, dest, *md); err != nil {
+		return err
+	}
+	a.logger.Info("scene analysis published", Fields{
+		"contentId": contentID, "cuts": len(analysis.Cuts), "blackSegments": len(analysis.BlackSegments),
+		"truncated": analysis.Truncated, "durationMs": time.Since(started).Milliseconds(),
+	})
+	return nil
 }
 
 // legacyOutputNeedsReencode decides whether a mapping written by an encoder

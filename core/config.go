@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"strconv"
@@ -63,8 +64,16 @@ type Config struct {
 	// written by an older encoder and re-encodes those the old encoder laid
 	// out wrongly (see legacyOutputNeedsReencode). Empty disables it.
 	ReencodeBelowVersion string
-	LogLevel             LogLevel
-	Platform             Platform
+	// SceneAnalysis analyses scenes for new encodes; SceneBackfill also
+	// analyses previously encoded content, at most SceneBackfillMaxPerRun
+	// contents per run. See docs/INTEGRATION.md §7.
+	SceneAnalysis           bool
+	SceneThreshold          float64
+	SceneThumbnailThreshold float64
+	SceneBackfill           bool
+	SceneBackfillMaxPerRun  int
+	LogLevel                LogLevel
+	Platform                Platform
 }
 
 // DefaultLadder is the v1 H.264/AAC ABR ladder.
@@ -123,6 +132,27 @@ func LoadConfig(platform Platform) (*Config, error) {
 		return nil, err
 	}
 
+	sceneThreshold, err := parseNumber("SCENE_THRESHOLD", 8)
+	if err != nil {
+		return nil, err
+	}
+	sceneThumbnailThreshold, err := parseNumber("SCENE_THUMBNAIL_THRESHOLD", 12)
+	if err != nil {
+		return nil, err
+	}
+	for name, v := range map[string]float64{"SCENE_THRESHOLD": sceneThreshold, "SCENE_THUMBNAIL_THRESHOLD": sceneThumbnailThreshold} {
+		if v <= 0 || v > 100 {
+			return nil, fmt.Errorf("%s must be between 0 (exclusive) and 100, got %s", name, formatFloat(v))
+		}
+	}
+	sceneBackfillMax, err := parseNumber("SCENE_BACKFILL_MAX_PER_RUN", 5)
+	if err != nil {
+		return nil, err
+	}
+	if sceneBackfillMax < 0 || sceneBackfillMax != math.Trunc(sceneBackfillMax) {
+		return nil, fmt.Errorf("SCENE_BACKFILL_MAX_PER_RUN must be a whole number ≥ 0, got %s", formatFloat(sceneBackfillMax))
+	}
+
 	reencodeBelow := strings.TrimSpace(os.Getenv("REENCODE_BELOW_VERSION"))
 	if reencodeBelow != "" {
 		if _, ok := parseVersion(reencodeBelow); !ok {
@@ -136,21 +166,26 @@ func LoadConfig(platform Platform) (*Config, error) {
 	}
 
 	return &Config{
-		Pairs:                 pairs,
-		Ladder:                ladder,
-		MaxRuntimeSeconds:     maxRuntime,
-		LockTTLMultiplier:     lockTTLMul,
-		BudgetMultiplier:      budgetMul,
-		PerceptualThreshold:   threshold,
-		PerceptualDryRun:      os.Getenv("PERCEPTUAL_DRY_RUN") == "true",
-		CleanupDeletedSources: os.Getenv("CLEANUP_DELETED_SOURCES") == "true",
-		CleanupDryRun:         os.Getenv("CLEANUP_DRY_RUN") == "true",
-		ErrorTombstones:       os.Getenv("ERROR_TOMBSTONES") != "false",
-		TombstoneMaxAttempts:  int(tombstoneAttempts),
-		MaxConcurrency:        int(maxConc),
-		ReencodeBelowVersion:  reencodeBelow,
-		LogLevel:              logLevel,
-		Platform:              platform,
+		Pairs:                   pairs,
+		Ladder:                  ladder,
+		MaxRuntimeSeconds:       maxRuntime,
+		LockTTLMultiplier:       lockTTLMul,
+		BudgetMultiplier:        budgetMul,
+		PerceptualThreshold:     threshold,
+		PerceptualDryRun:        os.Getenv("PERCEPTUAL_DRY_RUN") == "true",
+		CleanupDeletedSources:   os.Getenv("CLEANUP_DELETED_SOURCES") == "true",
+		CleanupDryRun:           os.Getenv("CLEANUP_DRY_RUN") == "true",
+		ErrorTombstones:         os.Getenv("ERROR_TOMBSTONES") != "false",
+		TombstoneMaxAttempts:    int(tombstoneAttempts),
+		MaxConcurrency:          int(maxConc),
+		ReencodeBelowVersion:    reencodeBelow,
+		SceneAnalysis:           os.Getenv("SCENE_ANALYSIS") == "true",
+		SceneThreshold:          sceneThreshold,
+		SceneThumbnailThreshold: sceneThumbnailThreshold,
+		SceneBackfill:           os.Getenv("SCENE_BACKFILL") == "true",
+		SceneBackfillMaxPerRun:  int(sceneBackfillMax),
+		LogLevel:                logLevel,
+		Platform:                platform,
 	}, nil
 }
 

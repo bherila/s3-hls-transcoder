@@ -39,6 +39,8 @@ Source-vs-source and dest-vs-dest sharing _is_ allowed.
 │       ├── 720p/...
 │       ├── 1080p/...
 │       ├── metadata.json
+│       ├── scenes.json                             ← scene analysis (SCENE_ANALYSIS, Go worker)
+│       ├── scenes/<ms>.jpg                         ← one thumbnail per strong cut / black end
 │       └── .processing                             ← per-video lease (transient)
 ├── mappings/
 │   └── <source-key-verbatim>.json                  ← source → contentId pointer
@@ -113,10 +115,12 @@ Strict sequence. Steps numbered for cross-reference; side effects called out exp
       10. **Upload HLS output.** All segments + playlists uploaded under `by-id/<contentId>/`.
       11. **Upload fingerprint** (`fingerprints/<contentId>.bin`) and **upsert** into `fingerprints/index.json`.
       12. **Write metadata.json** (probe results + ladder used + encoder version), **add this source key to `refs/<contentId>.json`**, and **write mapping** for this source key. If the mapping previously pointed at a different content ID, the source key is removed from that content's `refs/<contentId>.json` afterwards.
-      13. **Release per-video lease** (DELETE `.processing`).
-      14. Increment `processed` counter.
+      13. **Scene analysis** (Go worker, only if `SCENE_ANALYSIS=true`): see §6a. A failure is logged and leaves the output without an analysis; it never fails the source.
+      14. **Release per-video lease** (DELETE `.processing`).
+      15. Increment `processed` counter.
    3. **Cleanup pass** (only if `CLEANUP_DELETED_SOURCES=true`): see §6.
-   4. **Release global lock** (DELETE `.transcoder.lock`).
+   4. **Scene backfill** (Go worker, only if `SCENE_BACKFILL=true`), after every pair's sweep and while the pair locks are still held: see §6a.
+   5. **Release global lock** (DELETE `.transcoder.lock`).
 
 3. After all pairs complete, return a summary `{ processed, cached, deduped, busy, failed, durationMs }`.
 
@@ -169,6 +173,19 @@ The reverse index makes step 5 cost one GET per orphaned content ID plus one per
 The cleanup pass respects `source.prefix` — it only treats mappings _under_ a pair's source prefix as candidates — and, independently, only considers mappings its own pair wrote (step 3). Either check alone protects shared dest buckets with multiple source pairs; together they also cover pairs whose prefixes overlap.
 
 The image worker's cleanup pass (`image-mappings/`) applies the same ownership check. It needs no refcounting: each image mapping stands alone, so an orphan mapping is simply deleted.
+
+---
+
+## 6a. Scene analysis (SCENE_ANALYSIS, SCENE_BACKFILL)
+
+Go worker only. The app-facing format is in [docs/INTEGRATION.md §7](./docs/INTEGRATION.md#7-scene-analysis-and-frame-extraction).
+
+1. One decode of the local source scaled to a 180 px short edge runs `blackdetect=d=0.25:pix_th=0.10` and `scdet=threshold=SCENE_THRESHOLD`. Cut times are the first frame of the new shot; black segments end at the first non-black frame. Times are floored to whole milliseconds on the playback timeline (first frame = 0).
+2. Cuts closer than 500 ms merge into the strongest. At most 5,000 cuts are kept (the strongest, in time order; `truncated: true` when the limit applies).
+3. Thumbnails (180 px short edge, JPEG) are extracted by input-seeking to each point, frame-exact: every black-segment end before the end of the video, then cuts scoring at least `SCENE_THUMBNAIL_THRESHOLD`, strongest first, at most 500 in all. A point that yields no frame gets no thumbnail.
+4. Publish order: `scenes/<ms>.jpg`, then `scenes.json`, then `metadata.json` with `analysis.scenes = {key, detectorVersion}`. The pointer is the commit marker.
+5. **Backfill.** Mapping-cache hits are collected during the sweep, one per content ID. Afterwards, while budget remains, at most `SCENE_BACKFILL_MAX_PER_RUN` contents whose `metadata.json` exists but lacks a current `analysis.scenes` are analysed: under the per-video lease (re-checking `metadata.json` once held), from a fresh download whose SHA-256 must still equal the content ID (otherwise skipped: the next sweep transcodes the new bytes). Contents without `metadata.json` are never backfilled. Failures are logged and retried on a later run.
+6. Bumping `SceneDetectorVersion` makes the backfill regenerate older analyses.
 
 ---
 

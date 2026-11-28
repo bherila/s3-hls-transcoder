@@ -61,6 +61,10 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 	}
 	*nextPair = resume
 	pairs := make([]scheduledPair, len(cfg.Pairs))
+	var backfill *sceneBackfill
+	if !images && cfg.SceneBackfill && cfg.SceneBackfillMaxPerRun > 0 {
+		backfill = newSceneBackfill(cfg.SceneBackfillMaxPerRun)
+	}
 	// Cleanup must have a live context even after the shared deadline or SIGTERM.
 	defer func() {
 		advance := parent.Err() == nil && ctx.Err() == context.DeadlineExceeded
@@ -70,7 +74,7 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 			"processed": sum.Processed, "cached": sum.Cached, "deduped": sum.Deduped,
 			"busy": sum.Busy, "errored": sum.Errored, "failed": sum.Failed,
 			"durationMs": sum.DurationMs, "pairsProcessed": sum.PairsProcessed, "totalPairs": sum.TotalPairs,
-			"interrupted": ctx.Err() != nil,
+			"scenesBackfilled": sum.ScenesBackfilled, "interrupted": ctx.Err() != nil,
 		})
 	}()
 	start := 0
@@ -102,6 +106,9 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 					logger:       logger.WithFields(Fields{"tenant": name, "pairIndex": i}),
 					sourceClient: NewS3Client(pair.Source), destClient: NewS3Client(pair.Dest),
 					lockTTLSeconds: ComputeLockTTLSeconds(cfg.MaxRuntimeSeconds, cfg.LockTTLMultiplier),
+				}
+				if backfill != nil {
+					p.args.noteCached = backfill.noter(i, pair.Dest.Bucket)
 				}
 				lock, err := AcquireLock(ctx, AcquireOptions{
 					Client: p.args.destClient, Bucket: pair.Dest.Bucket, Platform: cfg.Platform,
@@ -202,6 +209,11 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 				sum.Errored++
 			}
 		}
+	}
+	// Every sweep has finished and the pair locks are still held: spend any
+	// remaining budget on scene-analysis backfill.
+	if backfill != nil && ctx.Err() == nil {
+		sum.ScenesBackfilled = backfill.run(ctx, pairs)
 	}
 	return sum
 }

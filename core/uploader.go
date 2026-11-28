@@ -29,6 +29,8 @@ func ContentTypeFor(filename string) string {
 		return "text/vtt"
 	case strings.HasSuffix(filename, ".json"):
 		return "application/json"
+	case strings.HasSuffix(filename, ".jpg"), strings.HasSuffix(filename, ".jpeg"):
+		return "image/jpeg"
 	default:
 		return "application/octet-stream"
 	}
