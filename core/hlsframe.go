@@ -155,18 +155,12 @@ func parseHLSAttributes(list string) map[string]string {
 	return out
 }
 
-// playbackLeadTolerance is how far past the playlist's end a playback time
-// may fall and still name a frame. Players report a frame at its presentation
-// time minus the first decode time, so B-frame delay (two frames with x264's
-// defaults) shifts every frame slightly later than the playlist timeline.
-const playbackLeadTolerance = 1.0
-
 // segmentsAround returns the segments that can hold the frame shown at t
 // (seconds of playback): the one the playlist places t in, plus its
 // neighbours. B-frame delay can put a segment's last frames past the next
 // segment's playlist start, and the first frame at or after t can open the
-// next segment.
-func segmentsAround(m hlsMedia, t float64) ([]hlsSegment, bool) {
+// next segment. The measured playback lead bounds requests past the end.
+func segmentsAround(m hlsMedia, t, playbackLead float64) ([]hlsSegment, bool) {
 	if len(m.segments) == 0 || t < 0 {
 		return nil, false
 	}
@@ -179,7 +173,7 @@ func segmentsAround(m hlsMedia, t float64) ([]hlsSegment, bool) {
 	}
 	if index < 0 {
 		last := m.segments[len(m.segments)-1]
-		if t >= last.start+last.duration+playbackLeadTolerance {
+		if t >= last.start+last.duration+playbackLead {
 			return nil, false
 		}
 		index = len(m.segments) - 1
@@ -284,15 +278,20 @@ func HLSPlaybackLead(ctx context.Context, get hlsObjectGetter, workDir string) (
 	if err != nil {
 		return 0, err
 	}
-	base, err := firstDecodeTime(ctx, r.firstPath)
+	_, lead, err := r.playbackTiming(ctx)
+	return lead, err
+}
+
+func (r *topRendition) playbackTiming(ctx context.Context) (base, lead float64, err error) {
+	base, err = firstDecodeTime(ctx, r.firstPath)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	first, err := firstPresentationTime(ctx, r.firstPath)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return math.Max(0, first-base), nil
+	return base, math.Max(0, first-base), nil
 }
 
 // ExtractHLSFrame writes the frame presented at ms into workDir as full.jpg
@@ -306,15 +305,15 @@ func ExtractHLSFrame(ctx context.Context, get hlsObjectGetter, ms int64, workDir
 	}
 	media := r.media
 
-	t := float64(ms) / 1000
-	segments, ok := segmentsAround(media, t)
-	if !ok {
-		return nil, unavailable("%dms is past the end of the video", ms)
-	}
 	// The playback timeline starts at the first segment's first decode time.
-	base, err := firstDecodeTime(ctx, r.firstPath)
+	base, lead, err := r.playbackTiming(ctx)
 	if err != nil {
 		return nil, err
+	}
+	t := float64(ms) / 1000
+	segments, ok := segmentsAround(media, t, lead)
+	if !ok {
+		return nil, unavailable("%dms is past the end of the video", ms)
 	}
 	initBody, firstBody, fetch := r.initBody, r.firstBody, r.fetch
 
