@@ -245,12 +245,14 @@ bucket and it writes `image-mappings/<source-key>.json` with a `pdqHash` field
 for near-duplicate detection. It computes hashes only — every duplicate decision
 stays in your app. See the [repository README](../README.md#workers).
 
-## 7. Planned: scene analysis and frame extraction
+## 7. Scene analysis and frame extraction
 
-> **Status: designed, not implemented.** Nothing in this section exists yet, and
-> none of it is in [SPEC.md](../SPEC.md). Both features are opt-in: a deployment
-> that does not enable them sees no change in behavior or output. The first
-> consumer's design is vora's `docs/media/video-annotations.md`.
+> **Status: scene analysis is implemented in the Go worker (`cmd/transcoder`;
+> [SPEC.md §6a](../SPEC.md#6a-scene-analysis-scene_analysis-scene_backfill)).
+> Frame extraction is designed, not implemented.** Both are opt-in: a
+> deployment that does not enable them sees no change in behavior or output,
+> apart from `metadata.json` gaining `source.frameRate`. The first consumer's
+> design is vora's `docs/media/video-annotations.md`.
 
 Two additions help an app annotate long videos: **scene analysis**, which
 suggests chapter starts, and **frame extraction**, which produces an exact still
@@ -285,7 +287,7 @@ It writes, in this order:
     "name": "ffmpeg-scdet",
     "version": 1,
     "threshold": 8,
-    "thumbnailThreshold": 20,
+    "thumbnailThreshold": 12,
     "analysisShortEdge": 180
   },
   "generatedAt": "2026-12-01T10:41:02.123Z",
@@ -326,18 +328,24 @@ hit and would never be revisited. With `SCENE_BACKFILL=true`, a cache hit whose
 analysed in place:
 
 - under the per-video lease, so it never races a re-encode;
-- reading the source through a presigned URL, without downloading it first;
-- at most `SCENE_BACKFILL_MAX_PER_RUN` contents per run (default 5), using only
-  budget left after new and changed sources;
+- from a fresh download of the source, whose SHA-256 must still match the
+  content ID (a replaced source is skipped; the next sweep transcodes it);
+- at most `SCENE_BACKFILL_MAX_PER_RUN` contents per run (default 5), after every
+  pair's sweep, so it uses only budget left after new and changed sources;
 - once per content ID, however many sources map to it.
 
-Re-encoding content with analysis enabled regenerates its scene files.
+Content without a `metadata.json` (encoded before it existed) is never
+backfilled. Re-encoding content with analysis enabled regenerates its scene
+files. Analysis runs after the video is published: if it fails, the failure is
+logged, the video stays playable without suggestions, and a backfill can retry
+it later. Once runs log `scenesBackfilled: 0`, turn the backfill off: while it
+is on, every run reads each cached content's `metadata.json`.
 
 | Variable                     | Default | Meaning                                |
 | ---------------------------- | ------- | -------------------------------------- |
 | `SCENE_ANALYSIS`             | `false` | Analyse scenes for new encodes         |
 | `SCENE_THRESHOLD`            | `8`     | Lowest `scdet` score recorded as a cut |
-| `SCENE_THUMBNAIL_THRESHOLD`  | `20`    | Lowest score that gets a thumbnail     |
+| `SCENE_THUMBNAIL_THRESHOLD`  | `12`    | Lowest score that gets a thumbnail     |
 | `SCENE_BACKFILL`             | `false` | Analyse previously encoded content     |
 | `SCENE_BACKFILL_MAX_PER_RUN` | `5`     | Backfill contents per run              |
 

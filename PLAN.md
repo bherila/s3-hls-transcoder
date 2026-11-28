@@ -276,6 +276,11 @@ Each pair JSON object:
 | `DEST_REGION`                |    no    | `auto`               |                                                                               |
 | `HLS_LADDER`                 |    no    | (built-in)           | JSON array overriding ABR ladder                                              |
 | `REENCODE_BELOW_VERSION`     |    no    | —                    | Re-encode outputs an older encoder laid out wrongly (see above)               |
+| `SCENE_ANALYSIS`             |    no    | `false`              | Go worker: write `scenes.json` + cut thumbnails for new encodes (SPEC §6a)    |
+| `SCENE_THRESHOLD`            |    no    | `8`                  | Lowest `scdet` score (0–100) recorded as a cut                                |
+| `SCENE_THUMBNAIL_THRESHOLD`  |    no    | `12`                 | Lowest cut score that gets a thumbnail                                        |
+| `SCENE_BACKFILL`             |    no    | `false`              | Go worker: also analyse previously encoded content, after each sweep          |
+| `SCENE_BACKFILL_MAX_PER_RUN` |    no    | `5`                  | Most contents backfilled per run                                              |
 | `MAX_RUNTIME_SECONDS`        |    no    | platform default     | Self-imposed runtime budget ceiling                                           |
 | `LOCK_TTL_MULTIPLIER`        |    no    | `1.5`                | Lock TTL = `MAX_RUNTIME × this`                                               |
 | `BUDGET_MULTIPLIER`          |    no    | `0.75`               | Budget = `MAX_RUNTIME × this`                                                 |

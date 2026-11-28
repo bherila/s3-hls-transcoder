@@ -27,6 +27,8 @@ type ProbeResult struct {
 	VideoCodec      string
 	AudioCodec      string
 	HasAudio        bool
+	// FrameRate is the video stream's frame rate as "num/den", or "" if unknown.
+	FrameRate string
 }
 
 type ffprobeStream struct {
@@ -37,6 +39,8 @@ type ffprobeStream struct {
 	// SampleAspectRatio is the pixel shape, e.g. "32:27" for anamorphic
 	// 720×480 shown at 16:9; "1:1", "0:1" or absent means square pixels.
 	SampleAspectRatio string `json:"sample_aspect_ratio"`
+	AvgFrameRate      string `json:"avg_frame_rate"`
+	RFrameRate        string `json:"r_frame_rate"`
 	SideDataList      []struct {
 		SideDataType string  `json:"side_data_type"`
 		Rotation     float64 `json:"rotation"`
@@ -111,6 +115,7 @@ func parseProbeOutput(raw []byte, input string) (*ProbeResult, error) {
 		Anamorphic: anamorphic,
 		VideoCodec: video.CodecName,
 		HasAudio:   audio != nil,
+		FrameRate:  streamFrameRate(video),
 	}
 	if data.Format.Duration != "" {
 		if d, err := strconv.ParseFloat(data.Format.Duration, 64); err == nil {
@@ -151,6 +156,21 @@ func streamRotation(s *ffprobeStream) int {
 		r += 360
 	}
 	return r
+}
+
+// streamFrameRate returns the average frame rate, falling back to the base
+// rate, as "num/den". ffprobe reports "0/0" when it cannot tell.
+func streamFrameRate(s *ffprobeStream) string {
+	for _, raw := range []string{s.AvgFrameRate, s.RFrameRate} {
+		if n, d, found := strings.Cut(raw, "/"); found {
+			num, err1 := strconv.Atoi(n)
+			den, err2 := strconv.Atoi(d)
+			if err1 == nil && err2 == nil && num > 0 && den > 0 {
+				return fmt.Sprintf("%d/%d", num, den)
+			}
+		}
+	}
+	return ""
 }
 
 // parseRatio parses "num:den" with both parts positive.
