@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"errors"
 	"math"
 	"os"
 	"os/exec"
@@ -50,19 +51,40 @@ seg_t_00002.m4s
 	if media.initURI != "init_t.mp4" || len(media.segments) != 3 || media.segments[2].start != 12.012 {
 		t.Fatalf("media = %+v", media)
 	}
-	around, ok := segmentsAround(media, 6.5)
+	around, ok := segmentsAround(media, 6.5, 0.067)
 	if !ok || len(around) != 3 || around[0].uri != "seg_t_00000.m4s" || around[2].uri != "seg_t_00002.m4s" {
 		t.Fatalf("around 6.5s = %+v", around)
 	}
-	if first, ok := segmentsAround(media, 0); !ok || len(first) != 2 {
+	if first, ok := segmentsAround(media, 0, 0.067); !ok || len(first) != 2 {
 		t.Fatalf("around the start = %+v", first)
 	}
 	// B-frame delay can put the last frame just past the playlist's end.
-	if last, ok := segmentsAround(media, 14.05); !ok || len(last) != 2 || last[1].uri != "seg_t_00002.m4s" {
+	if last, ok := segmentsAround(media, 14.05, 0.067); !ok || len(last) != 2 || last[1].uri != "seg_t_00002.m4s" {
 		t.Fatalf("just past the end = %+v", last)
 	}
-	if _, ok := segmentsAround(media, 15.1); ok {
+	if _, ok := segmentsAround(media, 15.1, 0.067); ok {
 		t.Error("well past the end should report none")
+	}
+}
+
+func TestSegmentsAroundUsesMeasuredPlaybackLead(t *testing.T) {
+	media := hlsMedia{segments: []hlsSegment{{uri: "last.m4s", start: 0, duration: 10}}}
+	for _, tc := range []struct {
+		name       string
+		time, lead float64
+		want       bool
+	}{
+		{"low frame rate last frame", 11, 2, true},
+		{"end of measured allowance", 12, 2, false},
+		{"no lead", 10, 0, false},
+		{"negative time", -1, 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			segments, ok := segmentsAround(media, tc.time, tc.lead)
+			if ok != tc.want || (ok && (len(segments) != 1 || segments[0].uri != "last.m4s")) {
+				t.Fatalf("segmentsAround = %+v, %v; want available=%v", segments, ok, tc.want)
+			}
+		})
 	}
 }
 
@@ -109,10 +131,15 @@ func TestParseFrameRequestKey(t *testing.T) {
 // B-frames and several segments, and returns the output directory.
 func numberedHLS(t *testing.T, seconds int) string {
 	t.Helper()
+	return numberedHLSAtRate(t, seconds, "30000/1001")
+}
+
+func numberedHLSAtRate(t *testing.T, seconds int, rate string) string {
+	t.Helper()
 	dir := t.TempDir()
 	src := filepath.Join(dir, "numbered.mp4")
 	gen := exec.Command(findFfmpeg(), "-loglevel", "error", "-y", "-f", "lavfi",
-		"-i", "nullsrc=s=640x360:r=30000/1001:d="+strconv.Itoa(seconds)+",geq=lum='16+mod(N\\,36)*6':cb=128:cr=128,format=yuv420p",
+		"-i", "nullsrc=s=640x360:r="+rate+":d="+strconv.Itoa(seconds)+",geq=lum='16+mod(N\\,36)*6':cb=128:cr=128,format=yuv420p",
 		"-c:v", "libx264", src)
 	if out, err := gen.CombinedOutput(); err != nil {
 		t.Fatalf("generating clip: %v\n%s", err, out)
@@ -204,6 +231,48 @@ func TestExtractHLSFrameReturnsTheFramePlayersShow(t *testing.T) {
 	}
 	if _, err := ExtractHLSFrame(context.Background(), dirGetter(t.TempDir()), 0, t.TempDir()); err == nil || !strings.Contains(err.Error(), "no master playlist") {
 		t.Errorf("missing content should be unavailable, got %v", err)
+	}
+}
+
+func TestExtractHLSFrameAllowsLowFrameRatePlaybackLead(t *testing.T) {
+	requireFfmpeg(t)
+	hls := numberedHLSAtRate(t, 10, "1")
+	variant, _ := bestVariant(parseMasterPlaylist(mustRead(t, filepath.Join(hls, "master.m3u8"))))
+	playlist := filepath.Join(hls, filepath.FromSlash(variant.uri))
+	rendition := filepath.Dir(playlist)
+	media := parseMediaPlaylist(mustRead(t, playlist))
+	parts := [][]byte{mustRead(t, filepath.Join(rendition, media.initURI))}
+	for _, segment := range media.segments {
+		parts = append(parts, mustRead(t, filepath.Join(rendition, segment.uri)))
+	}
+	whole := filepath.Join(t.TempDir(), "whole.mp4")
+	if err := writeConcat(whole, parts...); err != nil {
+		t.Fatal(err)
+	}
+	base, err := firstDecodeTime(context.Background(), whole)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pts := framePresentationTimes(t, whole)
+	if len(pts) != 10 {
+		t.Fatalf("expected ten 1 fps frames, got %d", len(pts))
+	}
+	last := media.segments[len(media.segments)-1]
+	end := last.start + last.duration
+	ms := int64(math.Floor((pts[len(pts)-1] - base) * 1000))
+	if float64(ms)/1000 < end+1 {
+		t.Fatalf("fixture must put the last frame beyond the old cutoff: last=%dms end=%.3fs", ms, end)
+	}
+	result, err := ExtractHLSFrame(context.Background(), dirGetter(hls), ms, t.TempDir())
+	if err != nil {
+		t.Fatalf("last low-frame-rate frame at %dms: %v", ms, err)
+	}
+	if got := jpegFrameNumber(t, result.FullPath); got != 9 {
+		t.Errorf("last frame = %d, want 9", got)
+	}
+	assertJPEGSize(t, result.ThumbPath, "426,240")
+	if _, err := ExtractHLSFrame(context.Background(), dirGetter(hls), 60_000, t.TempDir()); !errors.Is(err, ErrFrameUnavailable) {
+		t.Errorf("a time well past the end must remain unavailable: %v", err)
 	}
 }
 
