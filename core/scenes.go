@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -84,6 +85,9 @@ type SceneOptions struct {
 	DurationSeconds    float64
 	Threshold          float64
 	ThumbnailThreshold float64
+	// PlaybackLeadSeconds shifts source times onto the playback timeline
+	// players report (see HLSPlaybackLead).
+	PlaybackLeadSeconds float64
 	// OutputDir receives the thumbnails under SceneThumbnailDir/.
 	OutputDir string
 }
@@ -139,13 +143,67 @@ func AnalyzeScenes(ctx context.Context, opts SceneOptions) (*SceneAnalysis, erro
 		Truncated:     truncated,
 	}
 
+	// Thumbnails are cut from the source at source times, then every time is
+	// moved onto the playback timeline and each thumbnail named for it.
 	points := sceneThumbnailPoints(analysis, opts.ThumbnailThreshold, maxSceneThumbnails)
-	written, err := extractSceneThumbnails(ctx, opts.Input, filepath.Join(opts.OutputDir, SceneThumbnailDir), points)
+	sourceDir := filepath.Join(opts.OutputDir, "scene-source")
+	defer os.RemoveAll(sourceDir)
+	written, err := extractSceneThumbnails(ctx, opts.Input, sourceDir, points)
 	if err != nil {
 		return nil, err
 	}
-	attachSceneThumbnails(analysis, written)
+	leadMs := int64(math.Round(math.Max(0, opts.PlaybackLeadSeconds) * 1000))
+	if err := shiftSceneTimes(analysis, written, leadMs, sourceDir, filepath.Join(opts.OutputDir, SceneThumbnailDir)); err != nil {
+		return nil, err
+	}
 	return analysis, nil
+}
+
+// shiftSceneTimes moves every time by leadMs and moves each written
+// thumbnail from sourceDir/<sourceMs>.jpg to thumbDir/<playbackMs>.jpg.
+func shiftSceneTimes(a *SceneAnalysis, written map[int64]bool, leadMs int64, sourceDir, thumbDir string) error {
+	if err := os.MkdirAll(thumbDir, 0o755); err != nil {
+		return err
+	}
+	moved := map[int64]bool{}
+	move := func(sourceMs int64) (string, error) {
+		if !written[sourceMs] {
+			return "", nil
+		}
+		playbackMs := sourceMs + leadMs
+		if !moved[sourceMs] {
+			from := filepath.Join(sourceDir, fmt.Sprintf("%d.jpg", sourceMs))
+			if err := os.Rename(from, filepath.Join(thumbDir, fmt.Sprintf("%d.jpg", playbackMs))); err != nil {
+				return "", err
+			}
+			moved[sourceMs] = true
+		}
+		return SceneThumbnailName(playbackMs), nil
+	}
+	for i := range a.Cuts {
+		name, err := move(a.Cuts[i].Ms)
+		if err != nil {
+			return err
+		}
+		a.Cuts[i].Thumbnail = name
+		a.Cuts[i].Ms += leadMs
+	}
+	for i := range a.BlackSegments {
+		name, err := move(a.BlackSegments[i].EndMs)
+		if err != nil {
+			return err
+		}
+		a.BlackSegments[i].Thumbnail = name
+		a.BlackSegments[i].StartMs += leadMs
+		a.BlackSegments[i].EndMs += leadMs
+	}
+	if a.Cuts == nil {
+		a.Cuts = []SceneCut{}
+	}
+	if a.BlackSegments == nil {
+		a.BlackSegments = []BlackSegment{}
+	}
+	return nil
 }
 
 // shortEdgeScale scales so the shorter side is edge pixels, keeping the aspect
@@ -295,6 +353,7 @@ func extractSceneThumbnails(ctx context.Context, input, dir string, points []int
 		return nil, err
 	}
 	written := map[int64]bool{}
+	var firstErr error
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	work := make(chan int64)
@@ -304,11 +363,18 @@ func extractSceneThumbnails(ctx context.Context, input, dir string, points []int
 			defer wg.Done()
 			for ms := range work {
 				out := filepath.Join(dir, fmt.Sprintf("%d.jpg", ms))
-				if extractFrameJPEG(ctx, input, ms, out, sceneAnalysisShortEdge, 5) == nil {
-					mu.Lock()
+				err := extractFrameJPEG(ctx, input, ms, out, sceneAnalysisShortEdge, 5)
+				mu.Lock()
+				switch {
+				case err == nil:
 					written[ms] = true
-					mu.Unlock()
+				case errors.Is(err, errNoFrame):
+					// Nothing decodes at this point (for example the last
+					// moment of the video); the point simply gets no thumbnail.
+				case firstErr == nil:
+					firstErr = err
 				}
+				mu.Unlock()
 			}
 		}()
 	}
@@ -323,8 +389,16 @@ func extractSceneThumbnails(ctx context.Context, input, dir string, points []int
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// A real failure must not publish an incomplete analysis: the caller logs
+	// it and the content stays a backfill candidate.
+	if firstErr != nil {
+		return nil, firstErr
+	}
 	return written, nil
 }
+
+// errNoFrame reports that ffmpeg ran cleanly but decoded no frame at the point.
+var errNoFrame = errors.New("no frame at this point")
 
 // extractFrameJPEG writes the first frame at or after ms as a JPEG scaled to
 // shortEdge (0 keeps the full size). Input seeking with accurate seek decodes
@@ -344,28 +418,9 @@ func extractFrameJPEG(ctx context.Context, input string, ms int64, out string, s
 		return fmt.Errorf("ffmpeg frame extraction at %dms failed: %w\nstderr: %s", ms, err, tail(stderr.String(), 500))
 	}
 	if info, err := os.Stat(out); err != nil || info.Size() == 0 {
-		return fmt.Errorf("ffmpeg wrote no frame at %dms", ms)
+		return fmt.Errorf("%w (%dms)", errNoFrame, ms)
 	}
 	return nil
-}
-
-func attachSceneThumbnails(a *SceneAnalysis, written map[int64]bool) {
-	for i := range a.Cuts {
-		if written[a.Cuts[i].Ms] {
-			a.Cuts[i].Thumbnail = SceneThumbnailName(a.Cuts[i].Ms)
-		}
-	}
-	for i := range a.BlackSegments {
-		if written[a.BlackSegments[i].EndMs] {
-			a.BlackSegments[i].Thumbnail = SceneThumbnailName(a.BlackSegments[i].EndMs)
-		}
-	}
-	if a.Cuts == nil {
-		a.Cuts = []SceneCut{}
-	}
-	if a.BlackSegments == nil {
-		a.BlackSegments = []BlackSegment{}
-	}
 }
 
 // sceneAnalysisTimeout bounds one analysis so a pathological source cannot

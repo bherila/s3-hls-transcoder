@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -284,6 +286,8 @@ func TestSceneBackfillAnalysesOnlyContentThatNeedsIt(t *testing.T) {
 	fake.mu.Lock()
 	fake.objects["src/uploads/tape.mp4"] = body
 	fake.mu.Unlock()
+	// Backfill measures the playback lead from the already-published tree.
+	seedHLS(t, fake, "dest", contentID, transcodeForTest(t, clip))
 	fake.put("dest", MetadataKey(contentID), OutputMetadata{ContentID: contentID, EncoderVersion: Version, Source: MetadataSource{Width: 320, Height: 240, DurationSeconds: 7}})
 	// sha256:legacy has a mapping but predates metadata.json.
 
@@ -293,7 +297,7 @@ func TestSceneBackfillAnalysesOnlyContentThatNeedsIt(t *testing.T) {
 		logger: NewLogger(LevelError), sourceClient: client, destClient: client, lockTTLSeconds: 30,
 	}
 	backfill := newSceneBackfill(5)
-	note := backfill.noter(0, "dest")
+	note := backfill.noter(0, BucketConfig{Bucket: "dest"})
 	note(SourceObject{Key: "uploads/tape.mp4"}, SourceMapping{ContentID: contentID})
 	note(SourceObject{Key: "uploads/copy.mp4"}, SourceMapping{ContentID: contentID})
 	note(SourceObject{Key: "uploads/old.mp4"}, SourceMapping{ContentID: "sha256:legacy"})
@@ -352,7 +356,7 @@ func TestSceneBackfillSkipsReplacedSourcesAndRespectsTheLimit(t *testing.T) {
 		logger: NewLogger(LevelError), sourceClient: client, destClient: client, lockTTLSeconds: 30,
 	}
 	backfill := newSceneBackfill(1)
-	note := backfill.noter(0, "dest")
+	note := backfill.noter(0, BucketConfig{Bucket: "dest"})
 	note(SourceObject{Key: "a.mp4"}, SourceMapping{ContentID: "sha256:aaa"})
 	note(SourceObject{Key: "b.mp4"}, SourceMapping{ContentID: "sha256:bbb"})
 
@@ -386,4 +390,115 @@ func mustDecodeFake(t *testing.T, fake *cleanupS3Fake, bucket, key string, v any
 	if err := json.Unmarshal(body, v); err != nil {
 		t.Fatalf("decoding %s: %v", key, err)
 	}
+}
+
+func TestSceneBackfillKeepsCandidatesPerDestinationEndpoint(t *testing.T) {
+	b := newSceneBackfill(5)
+	a := b.noter(0, BucketConfig{Bucket: "hls", Endpoint: "https://one.example.com"})
+	c := b.noter(1, BucketConfig{Bucket: "hls", Endpoint: "https://two.example.com/"})
+	again := b.noter(2, BucketConfig{Bucket: "hls", Endpoint: "https://ONE.example.com/"})
+	for _, note := range []func(SourceObject, SourceMapping){a, c, again} {
+		note(SourceObject{Key: "x.mp4"}, SourceMapping{ContentID: "sha256:same"})
+	}
+	if len(b.candidates) != 2 || b.candidates[0].pairIndex != 0 || b.candidates[1].pairIndex != 1 {
+		t.Fatalf("candidates = %+v, want one per destination endpoint", b.candidates)
+	}
+}
+
+func TestSceneThumbnailsPropagateRealFailuresButSkipMissingFrames(t *testing.T) {
+	requireFfmpeg(t)
+	dir := t.TempDir()
+	clip := sceneTestClip(t, dir)
+
+	written, err := extractSceneThumbnails(context.Background(), clip, filepath.Join(dir, "past"), []int64{60_000})
+	if err != nil || len(written) != 0 {
+		t.Fatalf("a point past the end should just get no thumbnail: written=%v err=%v", written, err)
+	}
+
+	_, err = extractSceneThumbnails(context.Background(), filepath.Join(dir, "missing.mp4"), filepath.Join(dir, "broken"), []int64{1000})
+	if err == nil || errors.Is(err, errNoFrame) {
+		t.Fatalf("an ffmpeg failure must be returned, got %v", err)
+	}
+}
+
+func transcodeForTest(t *testing.T, src string) string {
+	t.Helper()
+	probe, err := ProbeSource(context.Background(), src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "hls")
+	if err := TranscodeToHLS(context.Background(), TranscodeOptions{Input: src, OutputDir: out, MediaTag: "t", HasAudio: probe.HasAudio,
+		Ladder: computeEffectiveLadder(DefaultLadder, probe.Width, probe.Height, probe.BitrateKbps, probe.VideoCodec)}); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// TestSceneCutTimesNameTheFramePlayersShowAfterTheCut ties the two features
+// together: a cut's playback time, sent back as a frame request, yields the
+// first frame of the new shot, and one frame earlier yields the old shot.
+func TestSceneCutTimesNameTheFramePlayersShowAfterTheCut(t *testing.T) {
+	requireFfmpeg(t)
+	dir := t.TempDir()
+	clip := sceneTestClip(t, dir)
+	hls := transcodeForTest(t, clip)
+	lead, err := HLSPlaybackLead(context.Background(), localHLSGetter(hls), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lead <= 0 || lead > 0.2 {
+		t.Fatalf("lead = %v, want the encoder's B-frame delay", lead)
+	}
+	probe, _ := ProbeSource(context.Background(), clip)
+	out := filepath.Join(dir, "analysis")
+	a, err := AnalyzeScenes(context.Background(), SceneOptions{
+		Input: clip, ContentID: "sha256:test", DurationSeconds: probe.DurationSeconds,
+		Threshold: 8, ThumbnailThreshold: 12, PlaybackLeadSeconds: lead, OutputDir: out,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var redToBlue *SceneCut
+	for i := range a.Cuts {
+		if abs64(a.Cuts[i].Ms-2002-int64(math.Round(lead*1000))) <= 1 {
+			redToBlue = &a.Cuts[i]
+		}
+	}
+	if redToBlue == nil {
+		t.Fatalf("no red→blue cut shifted by the lead in %+v", a.Cuts)
+	}
+	if redToBlue.Thumbnail != "" {
+		if _, err := os.Stat(filepath.Join(out, redToBlue.Thumbnail)); err != nil {
+			t.Errorf("thumbnail %s not at its playback-time name: %v", redToBlue.Thumbnail, err)
+		}
+	}
+
+	after, err := ExtractHLSFrame(context.Background(), localHLSGetter(hls), redToBlue.Ms, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := ExtractHLSFrame(context.Background(), localHLSGetter(hls), redToBlue.Ms-34, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := dominantChannel(t, after.FullPath); got != "blue" {
+		t.Errorf("frame at the cut is %s, want the first blue frame", got)
+	}
+	if got := dominantChannel(t, before.FullPath); got != "red" {
+		t.Errorf("frame one frame before the cut is %s, want the last red frame", got)
+	}
+}
+
+func dominantChannel(t *testing.T, path string) string {
+	t.Helper()
+	out, err := exec.Command(findFfmpeg(), "-v", "error", "-i", path, "-vf", "scale=1:1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-").Output()
+	if err != nil || len(out) < 3 {
+		t.Fatalf("decoding %s: %v", path, err)
+	}
+	if out[0] > out[2] {
+		return "red"
+	}
+	return "blue"
 }

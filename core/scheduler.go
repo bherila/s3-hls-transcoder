@@ -108,7 +108,7 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 					lockTTLSeconds: ComputeLockTTLSeconds(cfg.MaxRuntimeSeconds, cfg.LockTTLMultiplier),
 				}
 				if backfill != nil {
-					p.args.noteCached = backfill.noter(i, pair.Dest.Bucket)
+					p.args.noteCached = backfill.noter(i, pair.Dest)
 				}
 				lock, err := AcquireLock(ctx, AcquireOptions{
 					Client: p.args.destClient, Bucket: pair.Dest.Bucket, Platform: cfg.Platform,

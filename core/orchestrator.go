@@ -226,11 +226,29 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	// here leaves it without suggestions (a later backfill can add them) and
 	// never fails the source.
 	if a.cfg.SceneAnalysis {
-		if err := publishSceneAnalysis(ctx, a, contentID, localSource, probe.DurationSeconds, tempDir, &md); err != nil && ctx.Err() == nil {
+		if err := publishSceneAnalysis(ctx, a, contentID, localSource, probe.DurationSeconds, tempDir, localHLSGetter(outputDir), &md); err != nil && ctx.Err() == nil {
 			a.logger.Error("scene analysis failed; output published without it", Fields{"sourceKey": source.Key, "contentId": contentID, "error": err.Error()})
 		}
 	}
 	return outcomeTranscoded, nil
+}
+
+// localHLSGetter reads a tree that has not been uploaded yet.
+func localHLSGetter(dir string) hlsObjectGetter {
+	return func(_ context.Context, rel string) ([]byte, error) {
+		body, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return body, err
+	}
+}
+
+// bucketHLSGetter reads a published content's tree from the destination bucket.
+func bucketHLSGetter(a pairArgs, contentID string) hlsObjectGetter {
+	return func(ctx context.Context, rel string) ([]byte, error) {
+		return getObjectBytes(ctx, a.destClient, a.pair.Dest.Bucket, ByIDPrefix(contentID)+rel)
+	}
 }
 
 func (a pairArgs) noteCachedSource(source SourceObject, m SourceMapping) {
@@ -240,17 +258,22 @@ func (a pairArgs) noteCachedSource(source SourceObject, m SourceMapping) {
 }
 
 // publishSceneAnalysis analyses a local source and publishes its thumbnails,
-// then scenes.json, then metadata.json with the pointer, in that order.
-func publishSceneAnalysis(ctx context.Context, a pairArgs, contentID, localSource string, durationSeconds float64, workDir string, md *OutputMetadata) error {
+// then scenes.json, then metadata.json with the pointer, in that order. hls
+// reads the published tree, to put times on the playback timeline.
+func publishSceneAnalysis(ctx context.Context, a pairArgs, contentID, localSource string, durationSeconds float64, workDir string, hls hlsObjectGetter, md *OutputMetadata) error {
 	dest := a.pair.Dest.Bucket
 	actx, cancel := context.WithTimeout(ctx, sceneAnalysisTimeout(durationSeconds))
 	defer cancel()
 	outDir := filepath.Join(workDir, "scene-analysis")
 	started := time.Now()
+	lead, err := HLSPlaybackLead(actx, hls, filepath.Join(workDir, "scene-lead"))
+	if err != nil {
+		return err
+	}
 	analysis, err := AnalyzeScenes(actx, SceneOptions{
 		Input: localSource, ContentID: contentID, DurationSeconds: durationSeconds,
 		Threshold: a.cfg.SceneThreshold, ThumbnailThreshold: a.cfg.SceneThumbnailThreshold,
-		OutputDir: outDir,
+		PlaybackLeadSeconds: lead, OutputDir: outDir,
 	})
 	if err != nil {
 		return err

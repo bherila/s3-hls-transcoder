@@ -19,6 +19,12 @@ wake on Redis or an HTTP endpoint — see `core.Serve` and
 
 - **`cmd/transcoder`** — video → HLS (shells out to ffmpeg). Writes
   `mappings/<key>.json` → content-addressed `by-id/<id>/`.
+- **`cmd/framegrabber`** — exact frame on request: the app writes
+  `frame-requests/<contentId>/<ms>.json` to its source bucket and the worker
+  writes `by-id/<contentId>/frames/<ms>.jpg` (plus a thumbnail) from the
+  published HLS output. Its own lock, so requests never wait behind a
+  transcode. Built into the transcoder's Docker image. See
+  [docs/INTEGRATION.md §7](./docs/INTEGRATION.md#7-scene-analysis-and-frame-extraction).
 - **`cmd/imagehasher`** — image → PDQ perceptual hash (shells out to the C++
   `pdq-photo-hasher` tool, exactly as the transcoder shells out to ffmpeg).
   Point `SOURCE_*` at an image bucket and `DEST_*` at a results bucket; it

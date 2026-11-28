@@ -41,6 +41,8 @@ Source-vs-source and dest-vs-dest sharing _is_ allowed.
 │       ├── metadata.json
 │       ├── scenes.json                             ← scene analysis (SCENE_ANALYSIS, Go worker)
 │       ├── scenes/<ms>.jpg                         ← one thumbnail per strong cut / black end
+│       ├── frames/<ms>.jpg + <ms>_thumb.jpg        ← requested frames (cmd/framegrabber)
+│       ├── frames/<ms>.error.json                  ← a frame request that cannot succeed
 │       └── .processing                             ← per-video lease (transient)
 ├── mappings/
 │   └── <source-key-verbatim>.json                  ← source → contentId pointer
@@ -180,12 +182,25 @@ The image worker's cleanup pass (`image-mappings/`) applies the same ownership c
 
 Go worker only. The app-facing format is in [docs/INTEGRATION.md §7](./docs/INTEGRATION.md#7-scene-analysis-and-frame-extraction).
 
-1. One decode of the local source scaled to a 180 px short edge runs `blackdetect=d=0.25:pix_th=0.10` and `scdet=threshold=SCENE_THRESHOLD`. Cut times are the first frame of the new shot; black segments end at the first non-black frame. Times are floored to whole milliseconds on the playback timeline (first frame = 0).
+1. One decode of the local source scaled to a 180 px short edge runs `blackdetect=d=0.25:pix_th=0.10` and `scdet=threshold=SCENE_THRESHOLD`. Cut times are the first frame of the new shot; black segments end at the first non-black frame. Times are then moved onto the **playback timeline** (§6b) by adding the published stream's playback lead (its first presentation time minus its first decode time, measured on the top rendition) and floored to whole milliseconds.
 2. Cuts closer than 500 ms merge into the strongest. At most 5,000 cuts are kept (the strongest, in time order; `truncated: true` when the limit applies).
 3. Thumbnails (180 px short edge, JPEG) are extracted by input-seeking to each point, frame-exact: every black-segment end before the end of the video, then cuts scoring at least `SCENE_THUMBNAIL_THRESHOLD`, strongest first, at most 500 in all. A point that yields no frame gets no thumbnail.
 4. Publish order: `scenes/<ms>.jpg`, then `scenes.json`, then `metadata.json` with `analysis.scenes = {key, detectorVersion}`. The pointer is the commit marker.
 5. **Backfill.** Mapping-cache hits are collected during the sweep, one per content ID. Afterwards, while budget remains, at most `SCENE_BACKFILL_MAX_PER_RUN` contents whose `metadata.json` exists but lacks a current `analysis.scenes` are analysed: under the per-video lease (re-checking `metadata.json` once held), from a fresh download whose SHA-256 must still equal the content ID (otherwise skipped: the next sweep transcodes the new bytes). Contents without `metadata.json` are never backfilled. Failures are logged and retried on a later run.
 6. Bumping `SceneDetectorVersion` makes the backfill regenerate older analyses.
+
+---
+
+## 6b. Frame extraction (cmd/framegrabber)
+
+Go worker only. **Playback timeline:** a frame's playback time is its presentation time minus the stream's first decode time, which is what hls.js reports (`requestVideoFrameCallback` `mediaTime`, verified in Chromium); with x264's B-frame delay the first frame shows at about 0.067 s. Apps name a frame by `ms = floor(playback time × 1000)`, and seek to `ms + 1` ms to show it.
+
+1. Scans `FRAME_REQUEST_PREFIX` (default `frame-requests/`) in each pair's source bucket for `<contentId>/<ms>.json` (`0 ≤ ms ≤ 172800000`, canonical digits). Malformed keys are skipped and never deleted: the source bucket belongs to the app.
+2. Holds `.framegrabber.lock` in the destination bucket, never the transcoder's lock, so requests are answered while a transcode runs.
+3. A request is answered when `frames/<ms>.jpg` exists, or when `frames/<ms>.error.json` exists and is newer than the request object (rewriting the request retries it).
+4. Otherwise: read `master.m3u8`, pick the highest-resolution variant (then highest bandwidth), and fetch its init segment, its first segment (for the first decode time), and the segment the playlist places `ms` in plus its neighbours (B-frame delay can put a segment's last frames past the next segment's playlist start; a time up to 1 s past the playlist's end still selects the last segments). The concatenation is decoded with `-copyts`, and the first frame whose presentation time is at least first decode time + `ms`/1000 is written as `frames/<ms>_thumb.jpg` (240 px short edge), then `frames/<ms>.jpg` (rendition size), the completion marker.
+5. Requests that cannot succeed (no master playlist, a missing object, a time past the end, no frame decoded, a playlist reference escaping the content directory) get `frames/<ms>.error.json` (`{error, failedAt}`). Other failures are logged and retried on the next run.
+6. The worker never deletes requests; the app removes each after reading its result.
 
 ---
 
