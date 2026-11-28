@@ -326,6 +326,9 @@ func TestFrameRequestRewrittenAfterAnErrorIsRetried(t *testing.T) {
 	if outcome, err := processFrameRequest(context.Background(), client, "dest", fresh, logger); err != nil || outcome != frameWritten {
 		t.Fatalf("a rewritten request is retried: outcome=%v err=%v", outcome, err)
 	}
+	if fake.has("dest", FrameErrorKey(contentID, 500)) {
+		t.Error("a retry must remove the stale error marker")
+	}
 	fake.mu.Lock()
 	full := fake.objects["dest/"+FrameKey(contentID, 500)]
 	fake.mu.Unlock()

@@ -294,7 +294,7 @@ It writes, in this order:
   "contentId": "sha256:f7c3bcc0...",
   "detector": {
     "name": "ffmpeg-scdet",
-    "version": 1,
+    "version": 2,
     "threshold": 8,
     "thumbnailThreshold": 12,
     "analysisShortEdge": 180
@@ -324,7 +324,7 @@ It writes, in this order:
 ```json
 {
   "source": { "frameRate": "30000/1001" },
-  "analysis": { "scenes": { "key": "scenes.json", "detectorVersion": 1 } }
+  "analysis": { "scenes": { "key": "scenes.json", "detectorVersion": 2 } }
 }
 ```
 
@@ -403,7 +403,9 @@ existing `frames/<ms>.jpg` makes one a no-op, and so does an error marker newer
 than the request. To retry after an error, write the request again.
 
 **The app's side.** Poll for `frames/<ms>.jpg` or `frames/<ms>.error.json`.
-After seeing either, delete the request object; the worker never modifies the
+An error marker older than your current request belongs to an earlier attempt:
+ignore it (the worker deletes it when it retries). After seeing a frame or a
+current error, delete the request object; the worker never modifies the
 source bucket. A lifecycle rule on the request prefix is a sensible backstop.
 Content can be cleaned up while a frame is being extracted; the stray frame
 objects that leaves behind are caught by the defensive sweep planned in

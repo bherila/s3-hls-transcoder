@@ -99,11 +99,17 @@ func processFrameRequest(ctx context.Context, client *s3.Client, bucket string, 
 	if exists, _, err := objectInfo(ctx, client, bucket, FrameKey(req.ContentID, req.Ms)); err != nil || exists {
 		return frameAlreadyDone, err
 	}
-	// An error marker answers the request until the app rewrites it.
+	// An error marker answers the request until the app rewrites it. A
+	// rewritten request retries; the stale marker goes first so an app
+	// polling for an answer cannot mistake it for this attempt's.
 	if exists, modified, err := objectInfo(ctx, client, bucket, FrameErrorKey(req.ContentID, req.Ms)); err != nil {
 		return 0, err
 	} else if exists && !req.LastModified.After(modified) {
 		return frameAlreadyDone, nil
+	} else if exists {
+		if _, err := client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: aws.String(FrameErrorKey(req.ContentID, req.Ms))}); err != nil {
+			return 0, err
+		}
 	}
 
 	workDir, err := os.MkdirTemp("", "framegrabber-")

@@ -27,7 +27,7 @@ frame:2    pts:N/A  pts_time:N/A
 lavfi.scd.score=50
 `)
 	cuts := parseSceneCuts(printed)
-	want := []SceneCut{{Ms: 2002, Score: 15.63}, {Ms: 4004, Score: 9.77}}
+	want := []SceneCut{{Ms: 2002, Score: 15.63, sourceUs: 2_002_000}, {Ms: 4004, Score: 9.77, sourceUs: 4_004_000}}
 	if len(cuts) != len(want) {
 		t.Fatalf("cuts = %+v, want %+v", cuts, want)
 	}
@@ -44,19 +44,36 @@ something else
 [blackdetect @ 0x7f] black_start:0 black_end:0.5 black_duration:0.5
 [blackdetect @ 0x7f] black_start:9 black_end:9 black_duration:0`)
 	got := parseBlackSegments(stderr)
-	want := []BlackSegment{{StartMs: 0, EndMs: 500}, {StartMs: 4004, EndMs: 5005}}
+	want := []BlackSegment{{StartMs: 0, EndMs: 500, endUs: 500_000}, {StartMs: 4004, EndMs: 5005, startUs: 4_004_000, endUs: 5_005_000}}
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Fatalf("segments = %+v, want %+v", got, want)
 	}
 }
 
-func TestSecondsToMsFloorsWithoutLosingExactFrames(t *testing.T) {
-	// 60 frames at 30000/1001 is 2.002 s; float noise must not drop it to 2001.
-	if got := secondsToMs(60 * 1001.0 / 30000.0); got != 2002 {
-		t.Errorf("secondsToMs = %d, want 2002", got)
+func TestSecondsToUsFloorsWithoutLosingExactFrames(t *testing.T) {
+	// 60 frames at 30000/1001 is 2.002 s; float noise must not drop it below.
+	if got := secondsToUs(60 * 1001.0 / 30000.0); got != 2_002_000 {
+		t.Errorf("secondsToUs = %d, want 2002000", got)
 	}
-	if got := secondsToMs(1.0339); got != 1033 {
-		t.Errorf("secondsToMs = %d, want 1033", got)
+	if got := secondsToUs(1.0339999); got != 1_033_999 {
+		t.Errorf("secondsToUs = %d, want 1033999", got)
+	}
+}
+
+func TestShiftSceneTimesFloorsSourcePlusLeadOnce(t *testing.T) {
+	// At 24000/1001 fps frame 25 is at 1042.708 ms and a two-frame lead is
+	// 83.417 ms: 1126.125 ms on the playback timeline, so ms must be 1126
+	// (flooring each separately would give 1125, before the frame starts).
+	frame := 1001.0 / 24000.0
+	a := &SceneAnalysis{
+		Cuts:          []SceneCut{{Ms: 1042, sourceUs: secondsToUs(25 * frame)}},
+		BlackSegments: []BlackSegment{{StartMs: 0, EndMs: 1042, startUs: 0, endUs: secondsToUs(25 * frame)}},
+	}
+	if err := shiftSceneTimes(a, map[int64]bool{}, int64(math.Round(2*frame*1e6)), t.TempDir(), t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if a.Cuts[0].Ms != 1126 || a.BlackSegments[0].EndMs != 1126 || a.BlackSegments[0].StartMs != 83 {
+		t.Fatalf("shifted = %+v %+v", a.Cuts[0], a.BlackSegments[0])
 	}
 }
 
@@ -89,17 +106,21 @@ func TestCapSceneCutsKeepsTheStrongestInTimeOrder(t *testing.T) {
 }
 
 func TestSceneThumbnailPointsPrefersBlackEndsThenStrongCuts(t *testing.T) {
+	cut := func(ms int64, score float64) SceneCut { return SceneCut{Ms: ms, Score: score, sourceUs: ms * 1000} }
+	black := func(start, end int64) BlackSegment {
+		return BlackSegment{StartMs: start, EndMs: end, startUs: start * 1000, endUs: end * 1000}
+	}
 	a := &SceneAnalysis{
 		DurationMs:    10_000,
-		Cuts:          []SceneCut{{Ms: 1000, Score: 13}, {Ms: 2000, Score: 11}, {Ms: 3000, Score: 60}, {Ms: 5005, Score: 41}},
-		BlackSegments: []BlackSegment{{StartMs: 4004, EndMs: 5005}, {StartMs: 9500, EndMs: 10_000}},
+		Cuts:          []SceneCut{cut(1000, 13), cut(2000, 11), cut(3000, 60), cut(5005, 41)},
+		BlackSegments: []BlackSegment{black(4004, 5005), black(9500, 10_000)},
 	}
 	got := sceneThumbnailPoints(a, 12, 10)
-	want := []int64{1000, 3000, 5005}
+	want := []int64{1_000_000, 3_000_000, 5_005_000}
 	if strings.Join(int64s(got), ",") != strings.Join(int64s(want), ",") {
 		t.Fatalf("points = %v, want %v (a black end at the very end has no frame after it)", got, want)
 	}
-	if got := sceneThumbnailPoints(a, 12, 2); strings.Join(int64s(got), ",") != "3000,5005" {
+	if got := sceneThumbnailPoints(a, 12, 2); strings.Join(int64s(got), ",") != "3000000,5005000" {
 		t.Fatalf("capped points = %v, want black end then strongest cut", got)
 	}
 }
@@ -410,12 +431,12 @@ func TestSceneThumbnailsPropagateRealFailuresButSkipMissingFrames(t *testing.T) 
 	dir := t.TempDir()
 	clip := sceneTestClip(t, dir)
 
-	written, err := extractSceneThumbnails(context.Background(), clip, filepath.Join(dir, "past"), []int64{60_000})
+	written, err := extractSceneThumbnails(context.Background(), clip, filepath.Join(dir, "past"), []int64{60_000_000})
 	if err != nil || len(written) != 0 {
 		t.Fatalf("a point past the end should just get no thumbnail: written=%v err=%v", written, err)
 	}
 
-	_, err = extractSceneThumbnails(context.Background(), filepath.Join(dir, "missing.mp4"), filepath.Join(dir, "broken"), []int64{1000})
+	_, err = extractSceneThumbnails(context.Background(), filepath.Join(dir, "missing.mp4"), filepath.Join(dir, "broken"), []int64{1_000_000})
 	if err == nil || errors.Is(err, errNoFrame) {
 		t.Fatalf("an ffmpeg failure must be returned, got %v", err)
 	}
