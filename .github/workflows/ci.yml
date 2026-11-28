@@ -14,7 +14,46 @@ permissions:
   contents: read
 
 jobs:
+  # Pull requests that only change documentation skip the Go and integration
+  # jobs and run just the Prettier check, which covers Markdown. Pushes to main
+  # and manual runs always run everything.
+  #
+  # Everything fails open: jobs skip only on an explicit code=false. If this
+  # job fails, its output is empty and every job still runs, so a broken
+  # detector can never turn required checks into passing "skipped" results.
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git diff --name-only "$BASE_SHA...$HEAD_SHA" || true)"
+          printf 'Changed files:\n%s\n' "$changed"
+          # Anything other than Markdown, docs/, or LICENSE counts as code. An
+          # empty (or failed) diff also counts as code.
+          if printf '%s\n' "$changed" | grep -qvE '(^docs/|\.md$|^LICENSE$)'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -42,7 +81,11 @@ jobs:
           REQUIRE_FFMPEG: "1"
 
   node:
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    env:
+      CODE_CHANGED: ${{ needs.changes.outputs.code }}
     steps:
       - uses: actions/checkout@v4
 
@@ -59,19 +102,26 @@ jobs:
 
       - run: pnpm format:check
 
-      - run: pnpm lint
+      - if: env.CODE_CHANGED != 'false'
+        run: pnpm lint
 
-      - run: pnpm test:dependencies
+      - if: env.CODE_CHANGED != 'false'
+        run: pnpm test:dependencies
 
       # Build first: the entrypoint and integration packages typecheck against
       # lib/dist, not lib/src.
-      - run: pnpm build
+      - if: env.CODE_CHANGED != 'false'
+        run: pnpm build
 
-      - run: pnpm typecheck
+      - if: env.CODE_CHANGED != 'false'
+        run: pnpm typecheck
 
-      - run: pnpm test
+      - if: env.CODE_CHANGED != 'false'
+        run: pnpm test
 
   integration:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
