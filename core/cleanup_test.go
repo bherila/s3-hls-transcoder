@@ -28,6 +28,8 @@ type cleanupS3Fake struct {
 	modified map[string]time.Time
 	deletes  []string
 	gets     []string
+	// onGet, when set, runs after each GetObject is answered.
+	onGet func(bucket, key string)
 }
 
 func newCleanupS3Client(t *testing.T, fake *cleanupS3Fake) *s3.Client {
@@ -158,7 +160,11 @@ func (f *cleanupS3Fake) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		body, ok := f.objects[bucket+"/"+key]
 		f.gets = append(f.gets, bucket+"/"+key)
+		onGet := f.onGet
 		f.mu.Unlock()
+		if onGet != nil {
+			defer onGet(bucket, key)
+		}
 		if !ok {
 			http.Error(w, "not found", http.StatusNotFound)
 			return

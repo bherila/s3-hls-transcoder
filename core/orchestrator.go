@@ -143,6 +143,7 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	lease, err := AcquireLease(ctx, AcquireOptions{
 		Client: a.destClient, Bucket: dest, Platform: a.cfg.Platform,
 		MaxRuntimeSeconds: a.cfg.MaxRuntimeSeconds, LockTTLSeconds: a.lockTTLSeconds, Logger: a.logger,
+		Purpose: LeasePurposeTranscode,
 	}, contentID)
 	if err != nil {
 		return 0, err

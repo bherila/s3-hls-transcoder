@@ -10,9 +10,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+func ptr[T any](v T) *T { return &v }
 
 func TestParseMasterPlaylistPicksTheHighestResolution(t *testing.T) {
 	master := []byte(`#EXTM3U
@@ -403,5 +406,108 @@ func TestFrameRequestRewrittenAfterAnErrorIsRetried(t *testing.T) {
 	fake.mu.Unlock()
 	if !bytes.HasPrefix(full, []byte{0xFF, 0xD8}) {
 		t.Error("the frame should be a JPEG")
+	}
+}
+
+func TestFrameWorkerWaitsOutATranscodeButNotASceneAnalysis(t *testing.T) {
+	requireFfmpeg(t)
+	hls := numberedHLS(t, 3)
+	logger := NewLogger(LevelError)
+	lease := func(purpose string, startedAt time.Time) LockBody {
+		return LockBody{WorkerID: "w", StartedAt: startedAt.UTC().Format(time.RFC3339Nano), LockTTLSeconds: 600, Purpose: purpose}
+	}
+	for _, tc := range []struct {
+		name  string
+		lease *LockBody
+		want  frameOutcome
+	}{
+		{"no lease", nil, frameWritten},
+		{"a live transcode", ptr(lease(LeasePurposeTranscode, time.Now())), frameDeferred},
+		{"a live lease from an older worker", ptr(lease("", time.Now())), frameDeferred},
+		{"a scene analysis", ptr(lease(LeasePurposeSceneAnalysis, time.Now())), frameWritten},
+		{"a stale transcode", ptr(lease(LeasePurposeTranscode, time.Now().Add(-time.Hour))), frameWritten},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			contentID := "sha256:" + strings.Repeat("d", 64)
+			fake := &cleanupS3Fake{}
+			client := newCleanupS3Client(t, fake)
+			seedHLS(t, fake, "dest", contentID, hls)
+			fake.put("dest", MetadataKey(contentID), OutputMetadata{ContentID: contentID, EncoderVersion: "1.0.0", EncodedAt: "2026-11-01T00:00:00Z"})
+			if tc.lease != nil {
+				fake.put("dest", LeaseKey(contentID), *tc.lease)
+			}
+			req := FrameRequest{ContentID: contentID, Ms: 500, LastModified: time.Now()}
+			outcome, err := processFrameRequest(context.Background(), client, "dest", req, logger)
+			if err != nil || outcome != tc.want {
+				t.Fatalf("outcome=%v err=%v, want %v", outcome, err, tc.want)
+			}
+			if written := fake.has("dest", FrameKey(contentID, 500)); written != (tc.want == frameWritten) {
+				t.Errorf("frame written = %v", written)
+			}
+			if fake.has("dest", FrameErrorKey(contentID, 500)) {
+				t.Error("a deferred request must not get an error marker")
+			}
+		})
+	}
+}
+
+func TestFrameDiscardedWhenTheOutputChangesDuringExtraction(t *testing.T) {
+	requireFfmpeg(t)
+	hls := numberedHLS(t, 3)
+	contentID := "sha256:" + strings.Repeat("e", 64)
+	fake := &cleanupS3Fake{}
+	client := newCleanupS3Client(t, fake)
+	seedHLS(t, fake, "dest", contentID, hls)
+	fake.put("dest", MetadataKey(contentID), OutputMetadata{ContentID: contentID, EncoderVersion: "1.0.0", EncodedAt: "2026-11-01T00:00:00Z"})
+	logger := NewLogger(LevelError)
+
+	// A re-encode publishes new output while the frame is being cut.
+	var once sync.Once
+	fake.onGet = func(bucket, key string) {
+		if key == MasterPlaylistKey(contentID) {
+			once.Do(func() {
+				fake.put("dest", MetadataKey(contentID), OutputMetadata{ContentID: contentID, EncoderVersion: "1.1.0", EncodedAt: "2026-11-29T00:00:00Z"})
+			})
+		}
+	}
+	for _, ms := range []int64{500, 90_000} {
+		req := FrameRequest{ContentID: contentID, Ms: ms, LastModified: time.Now()}
+		once = sync.Once{}
+		fake.put("dest", MetadataKey(contentID), OutputMetadata{ContentID: contentID, EncoderVersion: "1.0.0", EncodedAt: "2026-11-01T00:00:00Z"})
+		if outcome, err := processFrameRequest(context.Background(), client, "dest", req, logger); err != nil || outcome != frameDeferred {
+			t.Fatalf("ms=%d: outcome=%v err=%v, want deferred", ms, outcome, err)
+		}
+		if fake.has("dest", FrameKey(contentID, ms)) || fake.has("dest", FrameThumbKey(contentID, ms)) || fake.has("dest", FrameErrorKey(contentID, ms)) {
+			t.Fatalf("ms=%d: nothing may be committed from a changing output", ms)
+		}
+	}
+
+	// Once the output is stable the request is answered, and a published
+	// frame is kept when the content is re-encoded again.
+	fake.onGet = nil
+	req := FrameRequest{ContentID: contentID, Ms: 500, LastModified: time.Now()}
+	if outcome, err := processFrameRequest(context.Background(), client, "dest", req, logger); err != nil || outcome != frameWritten {
+		t.Fatalf("stable output: outcome=%v err=%v", outcome, err)
+	}
+	fake.put("dest", MetadataKey(contentID), OutputMetadata{ContentID: contentID, EncoderVersion: "1.2.0", EncodedAt: "2026-12-01T00:00:00Z"})
+	if outcome, err := processFrameRequest(context.Background(), client, "dest", req, logger); err != nil || outcome != frameAlreadyDone {
+		t.Fatalf("after a re-encode the frame is kept: outcome=%v err=%v", outcome, err)
+	}
+}
+
+func TestLeasesRecordTheirPurpose(t *testing.T) {
+	fake := &cleanupS3Fake{}
+	client := newCleanupS3Client(t, fake)
+	handle, err := AcquireLease(context.Background(), AcquireOptions{
+		Client: client, Bucket: "dest", Platform: PlatformLocal, MaxRuntimeSeconds: 60, LockTTLSeconds: 90,
+		Logger: NewLogger(LevelError), Purpose: LeasePurposeTranscode,
+	}, "sha256:"+strings.Repeat("f", 64))
+	if err != nil || handle == nil {
+		t.Fatalf("lease: %v %v", handle, err)
+	}
+	var body LockBody
+	mustDecodeFake(t, fake, "dest", LeaseKey("sha256:"+strings.Repeat("f", 64)), &body)
+	if body.Purpose != LeasePurposeTranscode || !body.live(time.Now()) {
+		t.Errorf("lease body = %+v", body)
 	}
 }

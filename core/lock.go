@@ -25,6 +25,22 @@ type LockBody struct {
 	StartedAt      string  `json:"startedAt"`
 	ExpectedEndBy  string  `json:"expectedEndBy"`
 	LockTTLSeconds float64 `json:"lockTtlSeconds"`
+	// Purpose says what a per-video lease is for (LeasePurpose*). Empty on
+	// the global lock and on leases written by older workers.
+	Purpose string `json:"purpose,omitempty"`
+}
+
+// Per-video lease purposes. The frame worker waits out a transcode, which
+// rewrites the HLS tree, but not a scene analysis, which leaves it alone.
+const (
+	LeasePurposeTranscode     = "transcode"
+	LeasePurposeSceneAnalysis = "scene-analysis"
+)
+
+// live reports whether a lock body is still within its TTL.
+func (b *LockBody) live(now time.Time) bool {
+	startedAt, err := time.Parse(time.RFC3339Nano, b.StartedAt)
+	return err == nil && now.Sub(startedAt).Seconds() < b.LockTTLSeconds
 }
 
 // LockHandle is a held lock; call Release to drop it.
@@ -68,6 +84,8 @@ type AcquireOptions struct {
 	MaxRuntimeSeconds float64
 	LockTTLSeconds    float64
 	Logger            *Logger
+	// Purpose is recorded in the lock body (see LockBody.Purpose).
+	Purpose string
 }
 
 // AcquireLock takes a lock via conditional PUT (If-None-Match: *). Returns
@@ -127,6 +145,7 @@ func tryPutLock(ctx context.Context, opts AcquireOptions, key string) (*LockHand
 		StartedAt:      now.Format(time.RFC3339Nano),
 		ExpectedEndBy:  now.Add(time.Duration(opts.MaxRuntimeSeconds) * time.Second).Format(time.RFC3339Nano),
 		LockTTLSeconds: opts.LockTTLSeconds,
+		Purpose:        opts.Purpose,
 	}
 	data, _ := json.MarshalIndent(body, "", "  ")
 

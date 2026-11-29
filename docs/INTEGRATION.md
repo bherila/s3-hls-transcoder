@@ -407,6 +407,16 @@ An error marker older than your current request belongs to an earlier attempt:
 ignore it (the worker deletes it when it retries). After seeing a frame or a
 current error, delete the request object; the worker never modifies the
 source bucket. A lifecycle rule on the request prefix is a sensible backstop.
+
+**Re-encodes.** Treat a published `frames/<ms>.jpg` as permanent. Re-encoding
+content (`REENCODE_BELOW_VERSION`) keeps its frames: one cut from the earlier
+encode still shows that moment and keeps being served. The worker never cuts a
+frame from output that is being rewritten. It waits until the transcode
+finishes, and discards a result if the output changed while it was being cut,
+so a request can take longer while its content is re-encoded, but never yields
+a frame from a half-written tree. Scene analysis is redone by a re-encode when
+it is enabled; otherwise `metadata.json` loses its `analysis` pointer until a
+backfill adds it again.
 Content can be cleaned up while a frame is being extracted; the stray frame
 objects that leaves behind are caught by the defensive sweep planned in
 [FUTURE.md](../FUTURE.md#garbage-collection-of-unreferenced-by-id-directories).
