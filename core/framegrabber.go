@@ -91,7 +91,31 @@ const (
 	frameWritten frameOutcome = iota
 	frameAlreadyDone
 	frameUnavailable
+	// frameDeferred: the content's output is being transcoded, or changed
+	// during extraction; the request is retried on a later run.
+	frameDeferred
 )
+
+// outputGeneration identifies the published HLS output of a content, and
+// reports whether a transcode (or re-encode) currently holds its per-video
+// lease and may be rewriting it. A scene analysis lease does not count: it
+// leaves the HLS tree alone. A live lease from an older worker, which records
+// no purpose, is treated as a transcode.
+func outputGeneration(ctx context.Context, client *s3.Client, bucket, contentID string) (generation string, changing bool, err error) {
+	lease, err := readLock(ctx, client, bucket, LeaseKey(contentID))
+	if err != nil {
+		return "", false, err
+	}
+	if lease != nil && lease.live(time.Now()) && lease.Purpose != LeasePurposeSceneAnalysis {
+		return "", true, nil
+	}
+	md, err := ReadMetadata(ctx, client, bucket, contentID)
+	if err != nil || md == nil {
+		return "", false, err
+	}
+	// A scene backfill rewrites metadata.json but keeps these two fields.
+	return md.EncoderVersion + "@" + md.EncodedAt, false, nil
+}
 
 // processFrameRequest handles one request. Transient failures are returned
 // and retried on a later run; permanent ones become an error marker.
@@ -112,6 +136,20 @@ func processFrameRequest(ctx context.Context, client *s3.Client, bucket string, 
 		}
 	}
 
+	// Existing frames are kept when content is re-encoded: a frame cut from
+	// an earlier encode still shows that moment, and apps treat a published
+	// frame as permanent. What must not happen is a frame cut from a tree
+	// that is being rewritten, so wait out a transcode, and discard the
+	// result if the output changed while it was extracted.
+	before, changing, err := outputGeneration(ctx, client, bucket, req.ContentID)
+	if err != nil {
+		return 0, err
+	}
+	if changing {
+		logger.Info("content is being transcoded; frame deferred", Fields{"contentId": req.ContentID, "ms": req.Ms})
+		return frameDeferred, nil
+	}
+
 	workDir, err := os.MkdirTemp("", "framegrabber-")
 	if err != nil {
 		return 0, err
@@ -122,6 +160,17 @@ func processFrameRequest(ctx context.Context, client *s3.Client, bucket string, 
 		return getObjectBytes(ctx, client, bucket, ByIDPrefix(req.ContentID)+rel)
 	}
 	result, err := ExtractHLSFrame(ctx, get, req.Ms, workDir)
+	if err == nil || errors.Is(err, ErrFrameUnavailable) {
+		// Check again before answering, with a frame or an error marker.
+		after, changing, genErr := outputGeneration(ctx, client, bucket, req.ContentID)
+		if genErr != nil {
+			return 0, genErr
+		}
+		if changing || after != before {
+			logger.Info("content changed during extraction; frame deferred", Fields{"contentId": req.ContentID, "ms": req.Ms})
+			return frameDeferred, nil
+		}
+	}
 	if errors.Is(err, ErrFrameUnavailable) {
 		logger.Info("frame unavailable", Fields{"contentId": req.ContentID, "ms": req.Ms, "error": err.Error()})
 		return frameUnavailable, putJSONObject(ctx, client, bucket, FrameErrorKey(req.ContentID, req.Ms),
@@ -212,7 +261,7 @@ func runFrameRequests(parent context.Context, cfg *Config, logger *Logger, prefi
 	defer func() {
 		sum.DurationMs = time.Since(startedAt).Milliseconds()
 		logger.Info("frame run complete", Fields{
-			"written": sum.Processed, "alreadyDone": sum.Cached, "unavailable": sum.Errored,
+			"written": sum.Processed, "alreadyDone": sum.Cached, "unavailable": sum.Errored, "deferred": sum.Busy,
 			"failed": sum.Failed, "durationMs": sum.DurationMs, "interrupted": ctx.Err() != nil,
 		})
 	}()
@@ -276,6 +325,8 @@ func runPairFrameRequests(ctx context.Context, sourceClient, destClient *s3.Clie
 			sum.Cached++
 		case frameUnavailable:
 			sum.Errored++
+		case frameDeferred:
+			sum.Busy++
 		}
 	}
 }

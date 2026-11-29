@@ -88,6 +88,7 @@ func backfillSceneAnalysis(ctx context.Context, a pairArgs, c sceneBackfillCandi
 	lease, err := AcquireLease(ctx, AcquireOptions{
 		Client: a.destClient, Bucket: dest, Platform: a.cfg.Platform,
 		MaxRuntimeSeconds: a.cfg.MaxRuntimeSeconds, LockTTLSeconds: a.lockTTLSeconds, Logger: a.logger,
+		Purpose: LeasePurposeSceneAnalysis,
 	}, c.contentID)
 	if err != nil || lease == nil {
 		return false, false, err
