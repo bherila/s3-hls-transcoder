@@ -29,6 +29,14 @@ type OutputAnalysis struct {
 	Scenes *SceneAnalysisRef `json:"scenes,omitempty"`
 }
 
+// MetadataPerceptualMatch is one advisory perceptual match recorded at encode
+// time: another content in the same destination whose video signature was at
+// least PERCEPTUAL_THRESHOLD similar. It proves nothing about ownership.
+type MetadataPerceptualMatch struct {
+	ContentID  string  `json:"contentId"`
+	Similarity float64 `json:"similarity"`
+}
+
 // OutputMetadata is written to by-id/<contentID>/metadata.json.
 type OutputMetadata struct {
 	ContentID      string          `json:"contentId"`
@@ -37,6 +45,11 @@ type OutputMetadata struct {
 	Source         MetadataSource  `json:"source"`
 	Ladder         []LadderRung    `json:"ladder"`
 	Analysis       *OutputAnalysis `json:"analysis,omitempty"`
+	// PerceptualMatches lists earlier-encoded content that looked the same at
+	// encode time, highest similarity first. nil (absent) means an encoder that
+	// predates the field; an empty list means checked, none found. Advisory
+	// only: consumers must filter to content they may relate (see SPEC §5).
+	PerceptualMatches *[]MetadataPerceptualMatch `json:"perceptualMatches,omitempty"`
 }
 
 // HasCurrentSceneAnalysis reports whether the metadata points at a scene

@@ -18,6 +18,19 @@ A source object is considered a video if its key's basename has one of the follo
 
 If `SOURCE_PREFIX` (single-pair) or `source.prefix` (multi-pair) is set, only keys under that prefix are scanned.
 
+### 1.1a Source exclusion markers
+
+Off unless `SOURCE_EXCLUDE_PREFIX` (single-pair) or `source.excludePrefix` (multi-pair) is set; unset or empty leaves every behavior in this document unchanged. The value is normalized to no leading slash and exactly one trailing slash (`excluded`, `/excluded` and `excluded/` are all `excluded/`); a value made only of slashes is rejected at startup.
+
+- **Marker.** Any object in the **source bucket** at `<excludePrefix><sourceKey>.json` excludes the source key `<sourceKey>`. Its body is ignored (apps write `{"reason": "…", "excludedAt": "…"}`). The transcoder never writes or deletes markers; the source bucket stays read-only.
+- **Listing.** Once per pass per pair, after the pair lock is acquired and before its scan, every key under the exclude prefix is listed (paginated `ListObjectsV2`). Keys ending in `.json` become the pass's excluded set; other keys are ignored. A marker written during a pass takes effect on the next pass.
+- **Fail closed.** If that listing fails, the pair is skipped for this pass — no source is processed and the cleanup pass does not run — the error is logged and counted as `failed`, and nothing is tombstoned. The pair's lock is released (and, in the Go worker, its source cursor is left where it was).
+- **Scan.** An excluded key is skipped before step 4.2.2.1: no mapping read, download, transcode, mapping, reverse-index entry, fingerprint, tombstone or scene analysis. It is counted as `excluded` in the run summary (a field present only when some pair configures an exclude prefix). A wake request (Redis or `POST /wake`) only starts a pass, so it is subject to the same check.
+- **Cleanup.** With `CLEANUP_DELETED_SOURCES=true`, excluded keys are removed from the live set (§6 step 1), so their mappings become orphans and go through the normal reference-counted GC. With cleanup off, an excluded source's existing mapping and output stay in place; it is just not processed again.
+- **Re-enabling.** Deleting the marker makes the key an ordinary source on the next pass: mapping cache check, then byte-hash dedup or a transcode.
+- **Validation.** An exclude prefix equal to the pair's (normalized) source prefix is rejected at startup. One that lies inside the scanned source prefix (including an empty source prefix) is accepted with a startup warning: markers end in `.json`, which is neither a video nor an image extension, so they are never processed as sources, but each scan pages through them. `dest.excludePrefix` is rejected.
+- The image worker (`cmd/imagehasher`) applies the same markers to its image sources and image-mapping cleanup.
+
 ### 1.2 Destination bucket
 
 The destination bucket **must not overlap** with any source bucket. Overlap means the same endpoint (URL-normalized: lowercased scheme+host) AND bucket name, regardless of configured prefixes: output paths use the bucket-global namespace. Startup rejects both same-pair and cross-pair overlap.
@@ -101,7 +114,7 @@ Strict sequence. Steps numbered for cross-reference; side effects called out exp
       - Success → proceed.
       - Held by live worker (within `lockTtlSeconds`) → skip this pair cleanly.
       - Held but stale (past TTL) → DELETE and re-PUT atomically; if a third worker beat us, return.
-   2. **Scan source bucket** with pagination. For each video key, in listing order:
+   2. **Scan source bucket** with pagination. If the pair has an exclude prefix, its exclusion markers are listed first (§1.1a); a failure there skips the rest of this pair for the pass, cleanup included. For each video key, in listing order (an excluded key is skipped and counted as `excluded`):
       1. **Mapping cache check.** GET `<dest>/mappings/<source-key>.json`. If it exists with matching `sourceEtag` AND `sourceSize` → skip (counted as `cached`) — unless `REENCODE_BELOW_VERSION` is set and the mapping's `encoderVersion` is older, in which case the source is probed via a presigned URL and either restamped (layout already correct) or re-encoded (step 3 is then skipped for it). See PLAN.md "Re-encoding outputs from older encoders". _(Go worker only.)_
       2. **Stream-and-hash.** Single GET of source bytes; in parallel compute SHA-256 of bytes and write to a temp file.
       3. **Byte-hash dedup.** If `<dest>/by-id/sha256:<hash>/master.m3u8` exists → write mapping pointing at it (counted as `deduped`); skip transcode.
@@ -124,7 +137,7 @@ Strict sequence. Steps numbered for cross-reference; side effects called out exp
    4. **Scene backfill** (Go worker, only if `SCENE_BACKFILL=true`), after every pair's sweep and while the pair locks are still held: see §6a.
    5. **Release global lock** (DELETE `.transcoder.lock`).
 
-3. After all pairs complete, return a summary `{ processed, cached, deduped, busy, failed, durationMs }`.
+3. After all pairs complete, return a summary `{ processed, cached, deduped, busy, failed, durationMs }` (plus `excluded` when exclusion markers are configured).
 
 ### 4.1 Budget exit
 
@@ -134,6 +147,7 @@ The budget is shared across all pairs. The TypeScript worker checks it before ea
 
 - A failure on any single source key is logged, increments `failed`, and the loop continues with the next key. The Go worker releases the per-video lease on success, error or cancellation, and uses error tombstones to limit repeated failures on the same source version. The TypeScript worker leaves failed leases to expire after `lockTtlSeconds`.
 - A failure to acquire the global lock exits cleanly (return; not throw).
+- A failure to list a pair's exclusion markers skips that pair for the pass, cleanup included, and counts one `failed` (§1.1a). Nothing is tombstoned.
 - A failure during config load or overlap validation throws and aborts the run.
 
 ---
@@ -147,6 +161,8 @@ Two layers, applied in order:
 | **Byte-hash**  | SHA-256 of source bytes matches an existing `by-id/sha256:<hash>/` entry  | Always computed during download | Add a reference and write a mapping pointing at the existing entry. No transcode.                      |
 | **Perceptual** | dHash similarity ≥ `PERCEPTUAL_THRESHOLD` against an existing fingerprint | One ffmpeg pass per new video   | Advisory only: log candidate matches and quality comparison; do not reuse, repoint, or delete content. |
 
+Every perceptual match at or above the threshold (not just the best) is recorded in the new content's `metadata.json` as `perceptualMatches` — `[{contentId, similarity}]`, highest similarity first then content ID, at most 20, excluding the content itself; `[]` when none matched; absent for content encoded before the field existed. Only content already in the fingerprint index (encoded earlier) can appear, so consumers check both directions. The list is the hand-off to an ownership-aware consumer (see `docs/INTEGRATION.md`); the transcoder itself never acts on it.
+
 Perceptual matching is intentionally advisory because fingerprints do not prove tenant, owner, source-prefix, ACL, or exact-byte equivalence. A match must not cause mappings to be reused/repointed or existing outputs to be garbage-collected without an ownership-aware authorization design.
 
 `PERCEPTUAL_DRY_RUN=true` is retained as a configuration flag, but perceptual matches are always non-destructive.
@@ -157,7 +173,7 @@ Perceptual matching is intentionally advisory because fingerprints do not prove 
 
 Off by default. When enabled, runs once per bucket pair after all source keys have been processed. Algorithm:
 
-1. **Enumerate live source keys** by re-scanning the source bucket (no extension filter — every key counts as live).
+1. **Enumerate live source keys** by re-scanning the source bucket (no extension filter — every key counts as live), then remove the keys this pass's exclusion markers name (§1.1a): an excluded source is treated exactly like a deleted one, although its object remains in the source bucket.
 2. **Enumerate mapping keys** under `<dest>/mappings/`.
 3. **Compute orphans:** mappings whose decoded source key is NOT in the live set AND whose `sourceBucket`/`sourceEndpoint` match the pair being cleaned. Mappings written by another pair — or by a version that predates those fields — are skipped.
 4. **Group orphans by `contentId`.**
@@ -170,7 +186,7 @@ Off by default. When enabled, runs once per bucket pair after all source keys ha
 
 The reverse index makes step 5 cost one GET per orphaned content ID plus one per surviving reference, instead of a GET of every mapping in the bucket per orphaned content ID. See "Reverse index" in [PLAN.md](./PLAN.md).
 
-`CLEANUP_DRY_RUN=true` causes the cleanup pass to log every action it would take without performing any deletes.
+`CLEANUP_DRY_RUN=true` causes the cleanup pass to log every action it would take without performing any deletes, for excluded sources as for deleted ones.
 
 The cleanup pass respects `source.prefix` — it only treats mappings _under_ a pair's source prefix as candidates — and, independently, only considers mappings its own pair wrote (step 3). Either check alone protects shared dest buckets with multiple source pairs; together they also cover pairs whose prefixes overlap.
 
@@ -253,6 +269,8 @@ Bucket configuration is loaded in this priority order (first match wins):
 1. `BUCKETS_CONFIG_FILE` — path to a JSON file containing an array of pair objects.
 2. `BUCKETS_CONFIG` — JSON literal containing an array of pair objects.
 3. `SOURCE_*` / `DEST_*` env vars — single-pair fallback.
+
+Per-source options follow the same split: `SOURCE_PREFIX` / `SOURCE_EXCLUDE_PREFIX` in single-pair mode, `source.prefix` / `source.excludePrefix` in each pair object. The single-pair variables are not a fallback for structured pairs.
 
 ### 10.2 Credential cascade (per bucket within a pair)
 

@@ -3,6 +3,16 @@ import type { LadderRung } from "./config.js";
 import { metadataKey } from "./contentId.js";
 import { isNotFound } from "./s3.js";
 
+/**
+ * One advisory perceptual match recorded at encode time: another content in the
+ * same destination whose video signature was at least PERCEPTUAL_THRESHOLD
+ * similar. It proves nothing about ownership.
+ */
+export interface MetadataPerceptualMatch {
+  contentId: string;
+  similarity: number;
+}
+
 export interface OutputMetadata {
   contentId: string;
   encoderVersion: string;
@@ -14,6 +24,12 @@ export interface OutputMetadata {
     bitrateKbps?: number;
   };
   ladder: LadderRung[];
+  /**
+   * Earlier-encoded content that looked the same, highest similarity first.
+   * Absent: an encoder that predates the field. []: checked, none found.
+   * Advisory only; consumers must filter to content they may relate.
+   */
+  perceptualMatches?: MetadataPerceptualMatch[];
 }
 
 export async function readMetadata(
