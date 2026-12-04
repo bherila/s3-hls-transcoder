@@ -50,6 +50,9 @@ export {
 export type { SourceObject, ScanOptions } from "./scanner.js";
 export { scanSource, isVideoKey } from "./scanner.js";
 
+// Source exclusion markers
+export { normalizeExcludePrefix, exclusionMarkerKey, listExcludedSources } from "./exclusion.js";
+
 // Source byte hashing
 export type { HashedSource } from "./hasher.js";
 export { hashSource } from "./hasher.js";

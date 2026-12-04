@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
 
+import { normalizeExcludePrefix, validateExcludePrefixes } from "./exclusion.js";
+
 export type Platform = "aws-lambda" | "cloudflare-container" | "local";
 
 export interface BucketConfig {
@@ -9,6 +11,11 @@ export interface BucketConfig {
   secretAccessKey: string;
   region: string;
   prefix?: string;
+  /**
+   * Source buckets only: normalized prefix under which an app writes exclusion
+   * markers (see exclusion.ts). Unset disables them.
+   */
+  excludePrefix?: string;
 }
 
 export interface BucketPair {
@@ -39,6 +46,8 @@ export interface Config {
   maxVideoDurationSeconds: number;
   logLevel: "debug" | "info" | "warn" | "error";
   platform: Platform;
+  /** Non-fatal configuration findings; `runOnce` logs them. */
+  warnings?: string[];
 }
 
 export const DEFAULT_LADDER: readonly LadderRung[] = [
@@ -62,6 +71,7 @@ interface BucketInput {
   secretAccessKey?: string;
   region?: string;
   prefix?: string;
+  excludePrefix?: string;
 }
 
 interface PairInput {
@@ -77,6 +87,7 @@ export function loadConfig(platform: Platform): Config {
   const platformDefaultRuntime = PLATFORM_DEFAULT_MAX_RUNTIME[platform];
   const pairs = loadPairs();
   validateNoOverlaps(pairs);
+  const warnings = validateExcludePrefixes(pairs);
 
   return {
     pairs,
@@ -109,6 +120,7 @@ export function loadConfig(platform: Platform): Config {
     ),
     logLevel: parseLogLevel(process.env.LOG_LEVEL),
     platform,
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
 
@@ -200,6 +212,17 @@ function resolveBucket(
     region,
   };
   if (bucket.prefix) result.prefix = bucket.prefix;
+  if (side === "dest" && bucket.excludePrefix) {
+    throw new Error(
+      `${sourceName}[${idx}].dest.excludePrefix is not supported: exclusion markers live in ` +
+        `the source bucket (source.excludePrefix)`,
+    );
+  }
+  const excludePrefix = normalizeExcludePrefix(
+    bucket.excludePrefix,
+    `${sourceName}[${idx}].source.excludePrefix`,
+  );
+  if (excludePrefix) result.excludePrefix = excludePrefix;
   return result;
 }
 
@@ -212,6 +235,11 @@ function singlePairFromEnv(): BucketPair {
     region: optional("SOURCE_REGION", "auto"),
   };
   if (process.env.SOURCE_PREFIX) source.prefix = process.env.SOURCE_PREFIX;
+  const excludePrefix = normalizeExcludePrefix(
+    process.env.SOURCE_EXCLUDE_PREFIX,
+    "SOURCE_EXCLUDE_PREFIX",
+  );
+  if (excludePrefix) source.excludePrefix = excludePrefix;
 
   const dest: BucketConfig = {
     bucket: required("DEST_BUCKET"),

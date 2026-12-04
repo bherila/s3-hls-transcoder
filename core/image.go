@@ -84,14 +84,9 @@ func RunImagesOnce(ctx context.Context, opts OrchestratorOptions) RunSummary {
 // each mapping is a row-private hash with no shared output tree to GC.
 func RunImageCleanupPass(ctx context.Context, opts CleanupOptions) (CleanupResult, error) {
 	opts.Logger.Info("image cleanup: enumerating live source keys", Fields{"sourceBucket": opts.SourceBucket})
-	liveSources := map[string]bool{}
-	for obj, err := range ScanSource(ctx, opts.SourceClient, opts.SourceBucket, ScanOptions{
-		Prefix: opts.SourcePrefix, Filter: func(string) bool { return true },
-	}) {
-		if err != nil {
-			return CleanupResult{}, err
-		}
-		liveSources[obj.Key] = true
+	liveSources, err := liveSourceKeys(ctx, opts)
+	if err != nil {
+		return CleanupResult{}, err
 	}
 
 	var res CleanupResult

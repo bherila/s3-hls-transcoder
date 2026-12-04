@@ -8,6 +8,7 @@ import { runCleanupPass } from "./cleanup.js";
 import { byIdPrefix, formatContentId, masterPlaylistKey } from "./contentId.js";
 import { transcodedOutputExists } from "./dest.js";
 import { downloadAndHash } from "./download.js";
+import { listExcludedSources } from "./exclusion.js";
 import type { ProbeResult } from "./ffmpeg/probe.js";
 import { probeSource } from "./ffmpeg/probe.js";
 import { transcodeToHls } from "./ffmpeg/transcode.js";
@@ -45,6 +46,11 @@ export interface RunSummary {
   durationMs: number;
   pairsProcessed: number;
   totalPairs: number;
+  /**
+   * Sources skipped because an exclusion marker names them. Present only when
+   * some pair has an exclude prefix configured.
+   */
+  excluded?: number;
 }
 
 /**
@@ -55,6 +61,9 @@ export interface RunSummary {
 export async function runOnce(opts: OrchestratorOptions): Promise<RunSummary> {
   const { config, logger } = opts;
   const startedAt = Date.now();
+  for (const warning of config.warnings ?? []) {
+    logger.warn("configuration warning", { warning });
+  }
 
   const lockTtl = computeLockTtlSeconds(config.maxRuntimeSeconds, config.lockTtlMultiplier);
   const budget = computeBudgetSeconds(config.maxRuntimeSeconds, config.budgetMultiplier);
@@ -65,6 +74,7 @@ export async function runOnce(opts: OrchestratorOptions): Promise<RunSummary> {
   let deduped = 0;
   let busy = 0;
   let failed = 0;
+  let excluded = 0;
   let pairsProcessed = 0;
 
   for (let i = 0; i < config.pairs.length; i++) {
@@ -96,6 +106,7 @@ export async function runOnce(opts: OrchestratorOptions): Promise<RunSummary> {
       deduped += result.deduped;
       busy += result.busy;
       failed += result.failed;
+      excluded += result.excluded;
       if (result.acquiredLock) pairsProcessed++;
     } catch (err) {
       failed++;
@@ -120,6 +131,7 @@ export async function runOnce(opts: OrchestratorOptions): Promise<RunSummary> {
     durationMs: Date.now() - startedAt,
     pairsProcessed,
     totalPairs: config.pairs.length,
+    ...(config.pairs.some((p) => p.source.excludePrefix) ? { excluded } : {}),
   };
   logger.info("run complete", { ...summary });
   return summary;
@@ -131,6 +143,7 @@ interface PairResult {
   deduped: number;
   busy: number;
   failed: number;
+  excluded: number;
   acquiredLock: boolean;
 }
 
@@ -164,7 +177,15 @@ async function runPair(args: {
     logger,
   });
   if (!lock) {
-    return { processed: 0, cached: 0, deduped: 0, busy: 0, failed: 0, acquiredLock: false };
+    return {
+      processed: 0,
+      cached: 0,
+      deduped: 0,
+      busy: 0,
+      failed: 0,
+      excluded: 0,
+      acquiredLock: false,
+    };
   }
 
   let processed = 0;
@@ -172,6 +193,7 @@ async function runPair(args: {
   let deduped = 0;
   let busy = 0;
   let failed = 0;
+  let excluded = 0;
 
   try {
     logger.info("starting pair", {
@@ -180,6 +202,34 @@ async function runPair(args: {
       destBucket: pair.dest.bucket,
       ...(pair.source.prefix ? { sourcePrefix: pair.source.prefix } : {}),
     });
+
+    // Exclusion markers are listed in full once per pass. A pair whose markers
+    // cannot be read is neither processed nor cleaned up: guessing "nothing
+    // excluded" would re-encode a withdrawn source, or count it as live and
+    // keep its output.
+    let excludedSources: Set<string> | undefined;
+    const excludePrefix = pair.source.excludePrefix;
+    if (excludePrefix) {
+      try {
+        excludedSources = await listExcludedSources(
+          sourceClient,
+          pair.source.bucket,
+          excludePrefix,
+        );
+      } catch (err) {
+        logger.error("failed to list source exclusion markers; skipping pair this pass", {
+          pairIndex,
+          excludePrefix,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return { processed, cached, deduped, busy, failed: 1, excluded, acquiredLock: true };
+      }
+      logger.info("source exclusion markers listed", {
+        pairIndex,
+        excludePrefix,
+        excluded: excludedSources.size,
+      });
+    }
 
     const scanOpts: ScanOptions = {};
     if (pair.source.prefix) scanOpts.prefix = pair.source.prefix;
@@ -195,6 +245,12 @@ async function runPair(args: {
           failed,
         });
         break;
+      }
+      if (excludedSources?.has(source.key)) {
+        // Withdrawn by the app: no download, mapping or fingerprint.
+        excluded++;
+        logger.debug("skipping excluded source", { sourceKey: source.key });
+        continue;
       }
       try {
         const result = await processSource({
@@ -233,6 +289,7 @@ async function runPair(args: {
           sourceEndpoint: pair.source.endpoint,
           destBucket: pair.dest.bucket,
           ...(pair.source.prefix ? { sourcePrefix: pair.source.prefix } : {}),
+          ...(excludedSources ? { excludedSources } : {}),
           logger,
           dryRun: config.cleanupDryRun,
         });
@@ -247,7 +304,7 @@ async function runPair(args: {
     await lock.release();
   }
 
-  return { processed, cached, deduped, busy, failed, acquiredLock: true };
+  return { processed, cached, deduped, busy, failed, excluded, acquiredLock: true };
 }
 
 type ProcessResult = "transcoded" | "deduped" | "cached" | "lease-busy";

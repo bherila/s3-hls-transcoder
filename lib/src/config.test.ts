@@ -123,3 +123,83 @@ describe("loadConfig destination validation", () => {
     expect(loadConfig("local").pairs).toHaveLength(2);
   });
 });
+
+describe("loadConfig exclude prefix", () => {
+  function singlePair(sourcePrefix: string, excludePrefix: string): void {
+    delete process.env.BUCKETS_CONFIG_FILE;
+    delete process.env.BUCKETS_CONFIG;
+    Object.assign(process.env, {
+      SOURCE_BUCKET: "src",
+      SOURCE_ENDPOINT: "https://r2.example.com",
+      SOURCE_ACCESS_KEY_ID: "ak",
+      SOURCE_SECRET_ACCESS_KEY: "sk",
+      DEST_BUCKET: "dst",
+      DEST_ENDPOINT: "https://r2.example.com",
+      DEST_ACCESS_KEY_ID: "ak",
+      DEST_SECRET_ACCESS_KEY: "sk",
+      SOURCE_PREFIX: sourcePrefix,
+      SOURCE_EXCLUDE_PREFIX: excludePrefix,
+    });
+  }
+
+  function multiPair(source: Record<string, string>, dest: Record<string, string> = {}): void {
+    delete process.env.BUCKETS_CONFIG_FILE;
+    process.env.BUCKETS_CONFIG = JSON.stringify([
+      {
+        source: { bucket: "src", endpoint: "https://r2.example.com", ...source },
+        dest: { bucket: "dst", endpoint: "https://r2.example.com", ...dest },
+        accessKeyId: "ak",
+        secretAccessKey: "sk",
+      },
+    ]);
+  }
+
+  it("is off when unset", () => {
+    singlePair("", "");
+    const config = loadConfig("local");
+    expect(config.pairs[0]!.source.excludePrefix).toBeUndefined();
+    expect(config.warnings).toBeUndefined();
+  });
+
+  it.each(["excluded", "/excluded", "excluded/", "/excluded//"])(
+    "normalizes SOURCE_EXCLUDE_PREFIX=%s",
+    (raw) => {
+      singlePair("videos/", raw);
+      const config = loadConfig("local");
+      expect(config.pairs[0]!.source.excludePrefix).toBe("excluded/");
+      expect(config.warnings).toBeUndefined();
+    },
+  );
+
+  it.each(["", "videos/"])("warns when it lies inside the scan prefix '%s'", (sourcePrefix) => {
+    singlePair(sourcePrefix, "videos/excluded");
+    expect(loadConfig("local").warnings).toEqual([
+      expect.stringContaining("inside the scanned source prefix"),
+    ]);
+  });
+
+  it.each(["videos/", "videos", "/videos/"])("rejects %s, equal to the source prefix", (raw) => {
+    singlePair("videos/", raw);
+    expect(() => loadConfig("local")).toThrow(/equals the source prefix/);
+  });
+
+  it("rejects a value made only of slashes", () => {
+    singlePair("", "/");
+    expect(() => loadConfig("local")).toThrow(/SOURCE_EXCLUDE_PREFIX must name a prefix/);
+  });
+
+  it("reads source.excludePrefix from multi-pair config", () => {
+    multiPair({ prefix: "videos/", excludePrefix: "/excluded" });
+    const config = loadConfig("local");
+    expect(config.pairs[0]!.source.excludePrefix).toBe("excluded/");
+    expect(config.pairs[0]!.dest.excludePrefix).toBeUndefined();
+
+    multiPair({ prefix: "videos/", excludePrefix: "videos" });
+    expect(() => loadConfig("local")).toThrow(/equals the source prefix/);
+  });
+
+  it("rejects dest.excludePrefix", () => {
+    multiPair({}, { excludePrefix: "excluded/" });
+    expect(() => loadConfig("local")).toThrow(/dest\.excludePrefix is not supported/);
+  });
+});

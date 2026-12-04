@@ -142,7 +142,7 @@ function refs(contentId: string, sourceKeys: string[]): ContentRefs {
   return { version: 1, contentId, sourceKeys, updatedAt: "2026-01-01T00:00:00Z" };
 }
 
-function cleanup(fake: FakeS3, dryRun = false) {
+function cleanup(fake: FakeS3, dryRun = false, excludedSources?: ReadonlySet<string>) {
   return runCleanupPass({
     sourceClient: new S3Client({}),
     destClient: new S3Client({}),
@@ -151,6 +151,7 @@ function cleanup(fake: FakeS3, dryRun = false) {
     destBucket: DEST_BUCKET,
     logger: silentLogger,
     dryRun,
+    ...(excludedSources ? { excludedSources } : {}),
   });
 }
 
@@ -299,5 +300,85 @@ describe("runCleanupPass", () => {
     expect(fake.deletes).toHaveLength(0);
     expect(fake.has(DEST_BUCKET, mappingKey("a/deleted.mp4"))).toBe(true);
     expect(fake.has(DEST_BUCKET, refsKey(contentId))).toBe(false);
+  });
+});
+
+describe("runCleanupPass with excluded sources", () => {
+  // The source object stays in the bucket (retention); only an exclusion
+  // marker says it is withdrawn.
+  const excluded = new Set(["a/rejected.mp4"]);
+
+  it("treats an excluded source as deleted and GCs its unshared output", async () => {
+    const contentId = "sha256:excluded-content";
+    fake.put(SOURCE_BUCKET, "a/rejected.mp4", { data: "x" });
+    fake.put(DEST_BUCKET, mappingKey("a/rejected.mp4"), ownedMapping("a/rejected.mp4", contentId));
+    fake.put(DEST_BUCKET, refsKey(contentId), refs(contentId, ["a/rejected.mp4"]));
+    fake.put(DEST_BUCKET, masterPlaylistKey(contentId), { m3u8: "x" });
+    fake.put(DEST_BUCKET, fingerprintKey(contentId), { fp: "x" });
+
+    const result = await cleanup(fake, false, excluded);
+
+    expect(result).toMatchObject({ orphanMappingsDeleted: 1, contentIdsGcd: 1 });
+    for (const key of [
+      mappingKey("a/rejected.mp4"),
+      masterPlaylistKey(contentId),
+      fingerprintKey(contentId),
+      refsKey(contentId),
+    ]) {
+      expect(fake.has(DEST_BUCKET, key), key).toBe(false);
+    }
+    expect(fake.has(SOURCE_BUCKET, "a/rejected.mp4")).toBe(true);
+  });
+
+  it("keeps output a live source still references and rewrites its refs", async () => {
+    const contentId = "sha256:shared-content";
+    fake.put(SOURCE_BUCKET, "a/rejected.mp4", { data: "x" });
+    fake.put(SOURCE_BUCKET, "a/live.mp4", { data: "x" });
+    fake.put(DEST_BUCKET, mappingKey("a/rejected.mp4"), ownedMapping("a/rejected.mp4", contentId));
+    fake.put(DEST_BUCKET, mappingKey("a/live.mp4"), ownedMapping("a/live.mp4", contentId));
+    fake.put(DEST_BUCKET, refsKey(contentId), refs(contentId, ["a/live.mp4", "a/rejected.mp4"]));
+    fake.put(DEST_BUCKET, masterPlaylistKey(contentId), { m3u8: "x" });
+    fake.put(DEST_BUCKET, fingerprintKey(contentId), { fp: "x" });
+
+    const result = await cleanup(fake, false, excluded);
+
+    expect(result).toMatchObject({
+      contentIdsRetained: 1,
+      contentIdsGcd: 0,
+      orphanMappingsDeleted: 1,
+    });
+    expect(fake.has(DEST_BUCKET, mappingKey("a/rejected.mp4"))).toBe(false);
+    expect(fake.has(DEST_BUCKET, mappingKey("a/live.mp4"))).toBe(true);
+    expect(fake.has(DEST_BUCKET, masterPlaylistKey(contentId))).toBe(true);
+    expect(fake.has(DEST_BUCKET, fingerprintKey(contentId))).toBe(true);
+    expect(fake.json<ContentRefs>(DEST_BUCKET, refsKey(contentId)).sourceKeys).toEqual([
+      "a/live.mp4",
+    ]);
+  });
+
+  it("deletes nothing in dry-run mode", async () => {
+    const contentId = "sha256:excluded-content";
+    fake.put(SOURCE_BUCKET, "a/rejected.mp4", { data: "x" });
+    fake.put(DEST_BUCKET, mappingKey("a/rejected.mp4"), ownedMapping("a/rejected.mp4", contentId));
+    fake.put(DEST_BUCKET, masterPlaylistKey(contentId), { m3u8: "x" });
+
+    const result = await cleanup(fake, true, excluded);
+
+    expect(result).toMatchObject({ orphanMappingsFound: 1, contentIdsGcd: 1 });
+    expect(fake.deletes).toHaveLength(0);
+    expect(fake.has(DEST_BUCKET, mappingKey("a/rejected.mp4"))).toBe(true);
+  });
+
+  it("keeps a present source that no marker names", async () => {
+    const contentId = "sha256:live-content";
+    fake.put(SOURCE_BUCKET, "a/rejected.mp4", { data: "x" });
+    fake.put(DEST_BUCKET, mappingKey("a/rejected.mp4"), ownedMapping("a/rejected.mp4", contentId));
+    fake.put(DEST_BUCKET, masterPlaylistKey(contentId), { m3u8: "x" });
+
+    for (const set of [undefined, new Set(["a/other.mp4"])]) {
+      const result = await cleanup(fake, false, set);
+      expect(result.orphanMappingsFound).toBe(0);
+    }
+    expect(fake.deletes).toHaveLength(0);
   });
 });

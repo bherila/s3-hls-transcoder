@@ -70,12 +70,16 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 		advance := parent.Err() == nil && ctx.Err() == context.DeadlineExceeded
 		sum.Failed += finalizeScheduledPairs(pairs, cfg.Pairs, images, *nextPair, advance, logger, 10*time.Second)
 		sum.DurationMs = time.Since(startedAt).Milliseconds()
-		logger.Info("run complete", Fields{
+		fields := Fields{
 			"processed": sum.Processed, "cached": sum.Cached, "deduped": sum.Deduped,
 			"busy": sum.Busy, "errored": sum.Errored, "failed": sum.Failed,
 			"durationMs": sum.DurationMs, "pairsProcessed": sum.PairsProcessed, "totalPairs": sum.TotalPairs,
 			"scenesBackfilled": sum.ScenesBackfilled, "interrupted": ctx.Err() != nil,
-		})
+		}
+		if anyExclusion(cfg.Pairs) {
+			fields["excluded"] = sum.Excluded
+		}
+		logger.Info("run complete", fields)
 	}()
 	start := 0
 	if len(pairs) > 0 {
@@ -137,6 +141,25 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 					remaining--
 					continue
 				}
+				// Exclusion markers are listed in full once per pass. A pair
+				// whose markers cannot be read is neither processed nor
+				// cleaned up: guessing "nothing excluded" would re-encode a
+				// withdrawn source, or count it as live and keep its output.
+				if pair.Source.ExcludePrefix != "" {
+					excluded, err := ListExcludedSources(ctx, p.args.sourceClient, pair.Source.Bucket, pair.Source.ExcludePrefix)
+					if err != nil {
+						if ctx.Err() == nil {
+							sum.Failed++
+							p.args.logger.Error("failed to list source exclusion markers; skipping pair this pass", Fields{"excludePrefix": pair.Source.ExcludePrefix, "error": err.Error()})
+						}
+						stopScheduledPair(p)
+						p.done = true
+						remaining--
+						continue
+					}
+					p.args.excluded = excluded
+					p.args.logger.Info("source exclusion markers listed", Fields{"excludePrefix": pair.Source.ExcludePrefix, "excluded": len(excluded)})
+				}
 				scan := ScanOptions{Prefix: pair.Source.Prefix, StartAfter: resume}
 				if images {
 					scan.Filter = IsImageKey
@@ -164,7 +187,7 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 						SourceClient: p.args.sourceClient, DestClient: p.args.destClient,
 						SourceBucket: p.args.pair.Source.Bucket, SourceEndpoint: p.args.pair.Source.Endpoint,
 						DestBucket: p.args.pair.Dest.Bucket, SourcePrefix: p.args.pair.Source.Prefix,
-						Logger: p.args.logger, DryRun: cfg.CleanupDryRun,
+						Excluded: p.args.excluded, Logger: p.args.logger, DryRun: cfg.CleanupDryRun,
 					}
 					var cleanupErr error
 					if images {
@@ -180,6 +203,14 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 				stopScheduledPair(p)
 				p.done = true
 				remaining--
+				continue
+			}
+			if p.args.excluded[source.Key] {
+				// Withdrawn by the app: no download, mapping, tombstone or
+				// fingerprint. The cursor still moves past it.
+				p.lastAttempted, p.lastCompleted = source.Key, source.Key
+				sum.Excluded++
+				p.args.logger.Debug("skipping excluded source", Fields{"sourceKey": source.Key})
 				continue
 			}
 			p.lastAttempted = source.Key
@@ -279,4 +310,15 @@ func releaseAfterRun(lock *LockHandle) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	lock.Release(ctx)
+}
+
+// anyExclusion reports whether any pair has exclusion markers configured, so
+// a deployment without them keeps its existing run summary log unchanged.
+func anyExclusion(pairs []BucketPair) bool {
+	for _, p := range pairs {
+		if p.Source.ExcludePrefix != "" {
+			return true
+		}
+	}
+	return false
 }

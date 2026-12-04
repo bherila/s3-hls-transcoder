@@ -27,6 +27,9 @@ type BucketConfig struct {
 	SecretAccessKey string
 	Region          string
 	Prefix          string
+	// ExcludePrefix (source buckets only) is the normalized prefix under which
+	// an app writes exclusion markers (see exclude.go). Empty disables them.
+	ExcludePrefix string
 }
 
 // BucketPair is one source→dest transcoding job.
@@ -74,6 +77,9 @@ type Config struct {
 	SceneBackfillMaxPerRun  int
 	LogLevel                LogLevel
 	Platform                Platform
+	// Warnings are non-fatal configuration findings, logged by the
+	// entrypoint once its logger exists.
+	Warnings []string
 }
 
 // DefaultLadder is the v1 H.264/AAC ABR ladder.
@@ -97,6 +103,10 @@ func LoadConfig(platform Platform) (*Config, error) {
 		return nil, err
 	}
 	if err := validateNoOverlaps(pairs); err != nil {
+		return nil, err
+	}
+	warnings, err := validateExcludePrefixes(pairs)
+	if err != nil {
 		return nil, err
 	}
 	ladder, err := parseLadder(os.Getenv("HLS_LADDER"))
@@ -186,6 +196,7 @@ func LoadConfig(platform Platform) (*Config, error) {
 		SceneBackfillMaxPerRun:  int(sceneBackfillMax),
 		LogLevel:                logLevel,
 		Platform:                platform,
+		Warnings:                warnings,
 	}, nil
 }
 
@@ -196,6 +207,7 @@ type bucketInput struct {
 	SecretAccessKey string `json:"secretAccessKey"`
 	Region          string `json:"region"`
 	Prefix          string `json:"prefix"`
+	ExcludePrefix   string `json:"excludePrefix"`
 }
 
 type pairInput struct {
@@ -271,9 +283,17 @@ func resolveBucket(b bucketInput, pair pairInput, side string, idx int, sourceNa
 		return BucketConfig{}, fmt.Errorf("%s[%d].%s bucket '%s' is missing credentials (bucket/pair level or %s_ACCESS_KEY_ID / %s_SECRET_ACCESS_KEY)",
 			sourceName, idx, side, b.Bucket, envPrefix, envPrefix)
 	}
+	if side == "dest" && b.ExcludePrefix != "" {
+		return BucketConfig{}, fmt.Errorf("%s[%d].dest.excludePrefix is not supported: exclusion markers live in the source bucket (source.excludePrefix)", sourceName, idx)
+	}
+	excludePrefix, err := NormalizeExcludePrefix(b.ExcludePrefix)
+	if err != nil {
+		return BucketConfig{}, fmt.Errorf("%s[%d].source.excludePrefix %w", sourceName, idx, err)
+	}
 	return BucketConfig{
 		Bucket: b.Bucket, Endpoint: b.Endpoint, AccessKeyID: accessKeyID,
 		SecretAccessKey: secretAccessKey, Region: region, Prefix: b.Prefix,
+		ExcludePrefix: excludePrefix,
 	}, nil
 }
 
@@ -283,6 +303,9 @@ func singlePairFromEnv() (BucketPair, error) {
 		return BucketPair{}, err
 	}
 	src.Prefix = os.Getenv("SOURCE_PREFIX")
+	if src.ExcludePrefix, err = NormalizeExcludePrefix(os.Getenv("SOURCE_EXCLUDE_PREFIX")); err != nil {
+		return BucketPair{}, fmt.Errorf("SOURCE_EXCLUDE_PREFIX %w", err)
+	}
 	dst, err := requiredBucket("DEST")
 	if err != nil {
 		return BucketPair{}, err

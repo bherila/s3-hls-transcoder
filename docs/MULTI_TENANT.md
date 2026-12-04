@@ -96,6 +96,26 @@ Use explicit per-bucket credentials for independent tenants to avoid accidental
 fallback to another tenant's token. Grant source reads only and the required
 output reads/writes/deletes. Keep the JSON file out of git and mount it read-only.
 
+`source.excludePrefix` is optional and set per pair. It names the prefix in that
+pair's source bucket where its app writes exclusion markers
+(`<excludePrefix><sourceKey>.json`) for uploads that must stay in the bucket but
+stop being served; see
+[docs/INTEGRATION.md §4a](./INTEGRATION.md#4a-excluding-a-source-rejected-or-withdrawn-uploads).
+Leave it out for pairs that do not use markers. `SOURCE_EXCLUDE_PREFIX` applies
+only to the single-pair `SOURCE_*` configuration, not to structured pairs.
+
+```json
+{
+  "source": {
+    "bucket": "app-uploads",
+    "endpoint": "https://ACCOUNT.r2.cloudflarestorage.com",
+    "prefix": "videos/",
+    "excludePrefix": "excluded/"
+  },
+  "dest": { "bucket": "app-hls", "endpoint": "https://ACCOUNT.r2.cloudflarestorage.com" }
+}
+```
+
 For example, run the image built from this change with a shared CPU/memory cap:
 
 ```sh
@@ -148,7 +168,10 @@ ffmpeg processes still consume resources independently.
   Tenant-specific queues, wake tokens and per-tenant encode policies are not
   introduced here. One shared HTTP token should be kept within trusted callers.
 - Ladder, cleanup, re-encode and tombstone options apply to every configured pair.
-  Use a separate worker when those policies must differ.
+  Use a separate worker when those policies must differ. Exclusion markers are
+  the exception: `source.excludePrefix` is per pair, its markers are listed with
+  that pair's source credentials once per pass, and a failed listing skips only
+  that pair (processing and cleanup) for the pass.
 
 Daemon and one-shot cron workers both resume durable tenant/source progress.
 Destination locks protect media/index changes; the tenant cursor is a scheduling

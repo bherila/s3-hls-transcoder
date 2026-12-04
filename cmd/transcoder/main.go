@@ -32,6 +32,9 @@ func main() {
 	}
 	logger := core.NewLogger(cfg.LogLevel)
 	logger.Info("transcoder starting", core.Fields{"platform": "local", "version": core.Version, "pairs": len(cfg.Pairs)})
+	for _, w := range cfg.Warnings {
+		logger.Warn("configuration warning", core.Fields{"warning": w})
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

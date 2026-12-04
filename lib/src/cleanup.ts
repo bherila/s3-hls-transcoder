@@ -17,6 +17,11 @@ export interface CleanupOptions {
   destBucket: string;
   /** Restrict cleanup to mappings whose source key starts with this prefix. */
   sourcePrefix?: string;
+  /**
+   * Source keys named by exclusion markers. They are treated as deleted: never
+   * live, so their mappings are orphans.
+   */
+  excludedSources?: ReadonlySet<string>;
   logger: Logger;
   /** If true, log proposed actions but make no destructive S3 calls. */
   dryRun?: boolean;
@@ -51,17 +56,26 @@ export async function runCleanupPass(opts: CleanupOptions): Promise<CleanupResul
     sourceEndpoint,
     destBucket,
     sourcePrefix,
+    excludedSources,
     logger,
     dryRun,
   } = opts;
 
   logger.info("cleanup: enumerating live source keys", { sourceBucket });
   const liveSources = new Set<string>();
+  let excludedCount = 0;
   for await (const obj of scanSource(sourceClient, sourceBucket, {
     ...(sourcePrefix ? { prefix: sourcePrefix } : {}),
     filter: () => true, // everything, not just video extensions
   })) {
+    if (excludedSources?.has(obj.key)) {
+      excludedCount++;
+      continue;
+    }
     liveSources.add(obj.key);
+  }
+  if (excludedCount > 0) {
+    logger.info("cleanup: excluded sources treated as deleted", { count: excludedCount, dryRun });
   }
   logger.info("cleanup: live source count", { count: liveSources.size });
 

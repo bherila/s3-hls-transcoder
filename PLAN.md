@@ -244,6 +244,7 @@ Each pair JSON object:
     "bucket": "videos_source",
     "endpoint": "https://<account>.r2.cloudflarestorage.com",
     "prefix": "uploads/", // optional
+    "excludePrefix": "excluded/", // optional: exclusion markers (SPEC §1.1a)
     "accessKeyId": "...", // bucket-level credentials (optional)
     "secretAccessKey": "...",
     "region": "auto", // optional
@@ -269,6 +270,7 @@ Each pair JSON object:
 | `SOURCE_SECRET_ACCESS_KEY`    |    †     | —                    | Also env-level fallback                                                       |
 | `SOURCE_REGION`               |    no    | `auto`               |                                                                               |
 | `SOURCE_PREFIX`               |    no    | ``                   | Limit scan to this prefix (single-pair fallback only)                         |
+| `SOURCE_EXCLUDE_PREFIX`       |    no    | —                    | Source-bucket prefix of exclusion markers (single-pair only; SPEC §1.1a)      |
 | `DEST_BUCKET`                 |    †     | —                    |                                                                               |
 | `DEST_ENDPOINT`               |    †     | —                    |                                                                               |
 | `DEST_ACCESS_KEY_ID`          |    †     | —                    | Env-level fallback                                                            |
@@ -376,3 +378,4 @@ Two wake sources, usable together:
 - **Single-runner global lock + per-video lease.** Belt-and-suspenders. Global lock makes v1 simple; per-video lease is forward-compat for raising concurrency later.
 - **Conditional PUT (`If-None-Match: *`) for atomic locking.** Supported by R2 and modern S3. Removes the read-then-write race.
 - **Source bucket is read-only.** Never modified or deleted from. We only write to the destination bucket.
+- **Exclusion markers in the source bucket, not a deny-list in the destination.** An app that must keep a source but withdraw it (a moderation rejection under a retention rule) writes `<excludePrefix><sourceKey>.json` beside its uploads. The app already owns that bucket, so it needs no write access to the transcoder's; the transcoder stays read-only there; and the existing cleanup pass reclaims the output by treating the key as deleted, reusing its reference counting instead of adding a second deletion path. Markers are listed once per pass, and a failed listing skips the pair rather than guessing that nothing is excluded.

@@ -30,6 +30,12 @@ type cleanupS3Fake struct {
 	gets     []string
 	// onGet, when set, runs after each GetObject is answered.
 	onGet func(bucket, key string)
+	// lists records "<bucket>/<prefix>" for every ListObjectsV2 call.
+	lists []string
+	// failListPrefix, when set, makes listings with exactly this prefix fail.
+	failListPrefix string
+	// serverURL is the fake's endpoint once newCleanupS3Server started it.
+	serverURL string
 }
 
 func newCleanupS3Client(t *testing.T, fake *cleanupS3Fake) *s3.Client {
@@ -50,6 +56,7 @@ func newCleanupS3Server(t *testing.T, fake *cleanupS3Fake) string {
 	}
 	server := httptest.NewServer(http.HandlerFunc(fake.serveHTTP))
 	t.Cleanup(server.Close)
+	fake.serverURL = server.URL
 	return server.URL
 }
 
@@ -125,6 +132,14 @@ func (f *cleanupS3Fake) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && key == "" && q.Get("list-type") == "2":
 		prefix := q.Get("prefix")
 		f.mu.Lock()
+		f.lists = append(f.lists, bucket+"/"+prefix)
+		if f.failListPrefix != "" && prefix == f.failListPrefix {
+			f.mu.Unlock()
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `<Error><Code>AccessDenied</Code><Message>denied</Message></Error>`)
+			return
+		}
 		res := listBucketResult{Name: bucket, Prefix: prefix}
 		for k, body := range f.objects {
 			b, objKey, _ := strings.Cut(k, "/")
@@ -389,5 +404,152 @@ func TestImageCleanupDryRunDeletesNothing(t *testing.T) {
 	}
 	if !fake.has("dest", ImageMappingKey("a/deleted.jpg")) {
 		t.Error("dry run deleted the mapping")
+	}
+}
+
+// --- Exclusion markers --------------------------------------------------------
+
+func TestCleanupTreatsExcludedSourceAsDeletedAndGCsUnsharedOutput(t *testing.T) {
+	fake := &cleanupS3Fake{}
+	client := newCleanupS3Client(t, fake)
+
+	// The source object stays in the bucket (retention); only the marker says
+	// it is withdrawn.
+	const contentID = "sha256:excluded-content"
+	fake.put("source-a", "a/rejected.mp4", map[string]string{"data": "x"})
+	fake.put("dest", MappingKey("a/rejected.mp4"),
+		testMapping("a/rejected.mp4", "source-a", "https://source-a.example.com", contentID))
+	fake.put("dest", RefsKey(contentID), ContentRefs{Version: 1, ContentID: contentID, SourceKeys: []string{"a/rejected.mp4"}})
+	fake.put("dest", MasterPlaylistKey(contentID), map[string]string{"m3u8": "x"})
+	fake.put("dest", FingerprintKey(contentID), map[string]string{"fp": "x"})
+	fake.put("dest", fingerprintIndexKey, FingerprintIndex{Version: 1, Entries: []FingerprintIndexEntry{{ContentID: contentID}}})
+
+	opts := cleanupOptsForPairA(client)
+	opts.Excluded = map[string]bool{"a/rejected.mp4": true}
+	res, err := RunCleanupPass(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("RunCleanupPass: %v", err)
+	}
+	if res.OrphanMappingsFound != 1 || res.OrphanMappingsDeleted != 1 || res.ContentIDsGCd != 1 {
+		t.Errorf("unexpected result: %+v", res)
+	}
+	for _, key := range []string{MappingKey("a/rejected.mp4"), MasterPlaylistKey(contentID), FingerprintKey(contentID), RefsKey(contentID)} {
+		if fake.has("dest", key) {
+			t.Errorf("%s survived cleanup of an excluded source", key)
+		}
+	}
+	if !fake.has("source-a", "a/rejected.mp4") {
+		t.Error("cleanup touched the source bucket")
+	}
+	if idx, _ := ReadIndex(context.Background(), client, "dest"); idx != nil && len(idx.Entries) != 0 {
+		t.Errorf("fingerprint index still lists the content: %+v", idx.Entries)
+	}
+}
+
+func TestCleanupKeepsOutputSharedWithLiveSourceOfExcludedSource(t *testing.T) {
+	fake := &cleanupS3Fake{}
+	client := newCleanupS3Client(t, fake)
+
+	const contentID = "sha256:shared-content"
+	fake.put("source-a", "a/rejected.mp4", map[string]string{"data": "x"})
+	fake.put("source-a", "a/live.mp4", map[string]string{"data": "x"})
+	for _, key := range []string{"a/rejected.mp4", "a/live.mp4"} {
+		fake.put("dest", MappingKey(key), testMapping(key, "source-a", "https://source-a.example.com", contentID))
+	}
+	fake.put("dest", RefsKey(contentID), ContentRefs{Version: 1, ContentID: contentID, SourceKeys: []string{"a/live.mp4", "a/rejected.mp4"}})
+	fake.put("dest", MasterPlaylistKey(contentID), map[string]string{"m3u8": "x"})
+	fake.put("dest", FingerprintKey(contentID), map[string]string{"fp": "x"})
+
+	opts := cleanupOptsForPairA(client)
+	opts.Excluded = map[string]bool{"a/rejected.mp4": true}
+	res, err := RunCleanupPass(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("RunCleanupPass: %v", err)
+	}
+	if res.ContentIDsRetained != 1 || res.ContentIDsGCd != 0 || res.OrphanMappingsDeleted != 1 {
+		t.Errorf("unexpected result: %+v", res)
+	}
+	if fake.has("dest", MappingKey("a/rejected.mp4")) {
+		t.Error("excluded source's mapping was kept")
+	}
+	for _, key := range []string{MappingKey("a/live.mp4"), MasterPlaylistKey(contentID), FingerprintKey(contentID)} {
+		if !fake.has("dest", key) {
+			t.Errorf("%s deleted although a live source still references the content", key)
+		}
+	}
+	refs, err := ReadRefs(context.Background(), client, "dest", contentID)
+	if err != nil || refs == nil || len(refs.SourceKeys) != 1 || refs.SourceKeys[0] != "a/live.mp4" {
+		t.Errorf("refs not rewritten to the surviving reference: %+v, %v", refs, err)
+	}
+}
+
+func TestCleanupDryRunDeletesNothingForExcludedSource(t *testing.T) {
+	fake := &cleanupS3Fake{}
+	client := newCleanupS3Client(t, fake)
+
+	const contentID = "sha256:excluded-content"
+	fake.put("source-a", "a/rejected.mp4", map[string]string{"data": "x"})
+	fake.put("dest", MappingKey("a/rejected.mp4"),
+		testMapping("a/rejected.mp4", "source-a", "https://source-a.example.com", contentID))
+	fake.put("dest", MasterPlaylistKey(contentID), map[string]string{"m3u8": "x"})
+
+	opts := cleanupOptsForPairA(client)
+	opts.Excluded = map[string]bool{"a/rejected.mp4": true}
+	opts.DryRun = true
+	res, err := RunCleanupPass(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("RunCleanupPass: %v", err)
+	}
+	if res.OrphanMappingsFound != 1 || res.ContentIDsGCd != 1 {
+		t.Errorf("dry run should still report the planned GC: %+v", res)
+	}
+	if got := fake.deletedKeys(); len(got) != 0 {
+		t.Errorf("dry run deleted %v", got)
+	}
+	if !fake.has("dest", MappingKey("a/rejected.mp4")) || !fake.has("dest", MasterPlaylistKey(contentID)) {
+		t.Error("dry run removed the excluded source's mapping or output")
+	}
+}
+
+func TestCleanupWithoutExclusionKeepsPresentSource(t *testing.T) {
+	fake := &cleanupS3Fake{}
+	client := newCleanupS3Client(t, fake)
+
+	const contentID = "sha256:live-content"
+	fake.put("source-a", "a/rejected.mp4", map[string]string{"data": "x"})
+	fake.put("dest", MappingKey("a/rejected.mp4"),
+		testMapping("a/rejected.mp4", "source-a", "https://source-a.example.com", contentID))
+	fake.put("dest", MasterPlaylistKey(contentID), map[string]string{"m3u8": "x"})
+
+	// An exclusion set naming another key changes nothing for this one.
+	for _, excluded := range []map[string]bool{nil, {"a/other.mp4": true}} {
+		opts := cleanupOptsForPairA(client)
+		opts.Excluded = excluded
+		res, err := RunCleanupPass(context.Background(), opts)
+		if err != nil {
+			t.Fatalf("RunCleanupPass: %v", err)
+		}
+		if res != (CleanupResult{}) || len(fake.deletedKeys()) != 0 {
+			t.Fatalf("present, unexcluded source was cleaned up: %+v %v", res, fake.deletedKeys())
+		}
+	}
+}
+
+func TestImageCleanupTreatsExcludedSourceAsDeleted(t *testing.T) {
+	fake := &cleanupS3Fake{}
+	client := newCleanupS3Client(t, fake)
+
+	fake.put("source-a", "a/rejected.jpg", map[string]string{"data": "x"})
+	fake.put("dest", ImageMappingKey("a/rejected.jpg"),
+		testImageMapping("a/rejected.jpg", "source-a", "https://source-a.example.com"))
+
+	opts := cleanupOptsForPairA(client)
+	opts.Excluded = map[string]bool{"a/rejected.jpg": true}
+	res, err := RunImageCleanupPass(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("RunImageCleanupPass: %v", err)
+	}
+	if res.OrphanMappingsDeleted != 1 || fake.has("dest", ImageMappingKey("a/rejected.jpg")) {
+		t.Errorf("excluded image's mapping was not cleaned up: %+v", res)
 	}
 }

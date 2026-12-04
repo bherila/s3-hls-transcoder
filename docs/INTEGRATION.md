@@ -222,6 +222,67 @@ cleanup has happened, and it may lag by one cron cycle. If your app needs the
 video to look gone immediately, stop serving it on your side; do not wait for
 the bucket.
 
+## 4a. Excluding a source (rejected or withdrawn uploads)
+
+Sometimes a video has to stop being served while its upload stays in the
+source bucket: a moderation workflow rejects it, say, and retention rules
+forbid deleting the original. Deleting the source (§4) is not an option, so the
+app writes an **exclusion marker** next to it instead. The deployment enables
+this by setting `SOURCE_EXCLUDE_PREFIX` (single pair) or `source.excludePrefix`
+(per pair in `BUCKETS_CONFIG`); with neither set, markers mean nothing.
+
+**The marker.** With an exclude prefix of `excluded/`, the source
+`uploads/2026/clip.mp4` is excluded by this object in the **source** bucket:
+
+```
+excluded/uploads/2026/clip.mp4.json
+{ "reason": "rejected by moderation", "excludedAt": "2026-12-01T10:41:02Z" }
+```
+
+The key is what counts: `<excludePrefix><sourceKey>.json`, with the source key
+verbatim. The body is ignored, so record whatever your app finds useful. The
+prefix is normalized to one trailing slash, so `excluded`, `/excluded` and
+`excluded/` all mean `excluded/`. The transcoder only lists markers; it never
+writes or deletes them, so the app needs write access to the source bucket
+only, which it already has (rule 1). It never needs to write to the
+destination bucket.
+
+**Timing.** Markers are read once at the start of each pass. A marker takes
+effect on the next pass, not on one already running: a pass that has already
+started may still transcode the source. If the video must look gone at once,
+stop serving it on your side as well.
+
+**What happens.** From that pass on, the source is skipped entirely: no
+download, no transcode, no mapping, no error tombstone. Beyond that it depends
+on cleanup, exactly as for a deleted source:
+
+- `CLEANUP_DELETED_SOURCES=false`: the existing mapping and output stay where
+  they are, and keep playing for anyone who has the URL. The source is just
+  never processed again, even if it is replaced.
+- `CLEANUP_DELETED_SOURCES=true`: the pass treats the source as deleted. Its
+  mapping is removed (your app sees a 404), and its `by-id/` output is
+  garbage-collected only if **no other live source** maps to the same content.
+  If another upload had identical bytes, that upload keeps playing. With
+  `CLEANUP_DRY_RUN=true` the pass only logs what it would delete.
+
+**Undoing it.** Delete the marker. On the next pass the source is an ordinary
+upload again: it keeps its mapping if cleanup never removed it, or is
+reprocessed (sharing existing output when its bytes match, otherwise
+transcoded) if cleanup did.
+
+**Fail closed.** If the transcoder cannot list the exclude prefix (a permission
+or network error), it skips that pair for the pass: nothing is processed and
+nothing is cleaned up, so a withdrawn video is never re-encoded or counted as
+live by mistake. The error appears in the worker's logs, and the next pass
+tries again. Grant the transcoder's source credentials list access to the
+exclude prefix as well as to the scanned prefix.
+
+**Where to put the prefix.** Anywhere in the source bucket outside the
+uploads works best. A prefix inside the scanned prefix (or with no
+`SOURCE_PREFIX` at all) is allowed, with a startup warning: markers end in
+`.json`, so they are never mistaken for videos, but every scan lists them. A
+prefix equal to the source prefix is rejected.
+
 ## 5. Serving the destination bucket
 
 ### CORS
@@ -486,6 +547,9 @@ times. Native Safari HLS has not been checked yet.
 - [ ] Replacement is detected via `sourceEtag`/`sourceSize` if serving the
       previous rendition for a cycle is not acceptable.
 - [ ] Deletion is done by deleting the source object, never destination objects.
+- [ ] A video that must stay in the source bucket but stop being served gets an
+      exclusion marker (`<excludePrefix><sourceKey>.json`), if the deployment
+      sets an exclude prefix.
 - [ ] `errors/<source-key>.json` is surfaced somewhere an operator will see it.
 - [ ] The destination bucket has CORS for the player origins, and cache headers
       that distinguish `by-id/` from `mappings/`.

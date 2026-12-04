@@ -18,8 +18,11 @@ type CleanupOptions struct {
 	SourceEndpoint string
 	DestBucket     string
 	SourcePrefix   string
-	Logger         *Logger
-	DryRun         bool
+	// Excluded source keys (named by exclusion markers) are treated as
+	// deleted: they never count as live, so their mappings are orphans.
+	Excluded map[string]bool
+	Logger   *Logger
+	DryRun   bool
 }
 
 // CleanupResult summarizes a cleanup pass.
@@ -45,14 +48,9 @@ type orphanMapping struct {
 // another pair's mappings if multiple pairs share a dest bucket.
 func RunCleanupPass(ctx context.Context, opts CleanupOptions) (CleanupResult, error) {
 	opts.Logger.Info("cleanup: enumerating live source keys", Fields{"sourceBucket": opts.SourceBucket})
-	liveSources := map[string]bool{}
-	for obj, err := range ScanSource(ctx, opts.SourceClient, opts.SourceBucket, ScanOptions{
-		Prefix: opts.SourcePrefix, Filter: func(string) bool { return true },
-	}) {
-		if err != nil {
-			return CleanupResult{}, err
-		}
-		liveSources[obj.Key] = true
+	liveSources, err := liveSourceKeys(ctx, opts)
+	if err != nil {
+		return CleanupResult{}, err
 	}
 	opts.Logger.Info("cleanup: live source count", Fields{"count": len(liveSources)})
 
@@ -138,6 +136,29 @@ func RunCleanupPass(ctx context.Context, opts CleanupOptions) (CleanupResult, er
 
 	opts.Logger.Info("cleanup pass complete", Fields{"orphanMappingsFound": res.OrphanMappingsFound, "orphanMappingsDeleted": res.OrphanMappingsDeleted, "contentIdsGcd": res.ContentIDsGCd, "contentIdsRetained": res.ContentIDsRetained, "objectsDeleted": res.ObjectsDeleted, "dryRun": opts.DryRun})
 	return res, nil
+}
+
+// liveSourceKeys lists every key under the pair's source prefix (no extension
+// filter: anything present counts as live), minus the excluded ones.
+func liveSourceKeys(ctx context.Context, opts CleanupOptions) (map[string]bool, error) {
+	live := map[string]bool{}
+	excluded := 0
+	for obj, err := range ScanSource(ctx, opts.SourceClient, opts.SourceBucket, ScanOptions{
+		Prefix: opts.SourcePrefix, Filter: func(string) bool { return true },
+	}) {
+		if err != nil {
+			return nil, err
+		}
+		if opts.Excluded[obj.Key] {
+			excluded++
+			continue
+		}
+		live[obj.Key] = true
+	}
+	if excluded > 0 {
+		opts.Logger.Info("cleanup: excluded sources treated as deleted", Fields{"count": excluded, "dryRun": opts.DryRun})
+	}
+	return live, nil
 }
 
 func findOrphanMappings(ctx context.Context, opts CleanupOptions, liveSources map[string]bool) ([]orphanMapping, error) {

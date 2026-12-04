@@ -28,6 +28,8 @@ type RunSummary struct {
 	TotalPairs     int   `json:"totalPairs"`
 	// ScenesBackfilled counts contents given a scene analysis by SCENE_BACKFILL.
 	ScenesBackfilled int `json:"scenesBackfilled,omitempty"`
+	// Excluded counts sources skipped because an exclusion marker names them.
+	Excluded int `json:"excluded,omitempty"`
 }
 
 type processOutcome int
@@ -57,6 +59,9 @@ type pairArgs struct {
 	// noteCached, when set, records a mapping-cache hit as a scene-analysis
 	// backfill candidate, processed after the run's sweep (see sceneBackfill).
 	noteCached func(SourceObject, SourceMapping)
+	// excluded holds the source keys this pass's exclusion markers name
+	// (nil when the pair has no exclude prefix).
+	excluded map[string]bool
 }
 
 func processSource(ctx context.Context, a pairArgs, source SourceObject) (processOutcome, error) {
