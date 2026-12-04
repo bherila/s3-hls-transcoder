@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
+	"sort"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -130,15 +132,25 @@ type PerceptualMatch struct {
 	Entry      FingerprintIndexEntry
 }
 
-// FindPerceptualMatch linear-scans the index, pre-filtering by frame-count ratio
-// before downloading + comparing each blob. Returns the best match >= threshold.
-func FindPerceptualMatch(ctx context.Context, client *s3.Client, bucket string, incoming *VideoFingerprint, threshold float64) (*PerceptualMatch, error) {
+// MaxRecordedPerceptualMatches caps how many matches an encode records in its
+// metadata.json, so a heavily duplicated library cannot grow it without bound.
+const MaxRecordedPerceptualMatches = 20
+
+// FindPerceptualMatches linear-scans the index, pre-filtering by frame-count
+// ratio before downloading + comparing each blob. Returns every match >=
+// threshold, highest similarity first (ties by content ID), capped at
+// MaxRecordedPerceptualMatches. The content being encoded (self) is skipped, so
+// a re-encode never matches its own earlier fingerprint.
+func FindPerceptualMatches(ctx context.Context, client *s3.Client, bucket, self string, incoming *VideoFingerprint, threshold float64) ([]PerceptualMatch, error) {
 	idx, err := ReadIndex(ctx, client, bucket)
 	if err != nil {
 		return nil, err
 	}
-	var best *PerceptualMatch
+	matches := []PerceptualMatch{}
 	for _, entry := range idx.Entries {
+		if entry.ContentID == self {
+			continue
+		}
 		lo, hi := entry.HashCount, len(incoming.Hashes)
 		if lo > hi {
 			lo, hi = hi, lo
@@ -154,9 +166,34 @@ func FindPerceptualMatch(ctx context.Context, client *s3.Client, bucket string, 
 			continue
 		}
 		sim := FingerprintSimilarity(incoming, stored)
-		if sim >= threshold && (best == nil || sim > best.Similarity) {
-			best = &PerceptualMatch{ContentID: entry.ContentID, Similarity: sim, Entry: entry}
+		if sim >= threshold {
+			matches = append(matches, PerceptualMatch{ContentID: entry.ContentID, Similarity: sim, Entry: entry})
 		}
 	}
-	return best, nil
+	sortPerceptualMatches(matches)
+	if len(matches) > MaxRecordedPerceptualMatches {
+		matches = matches[:MaxRecordedPerceptualMatches]
+	}
+	return matches, nil
+}
+
+// sortPerceptualMatches orders matches by similarity, highest first, breaking
+// ties by content ID so the recorded list is deterministic.
+func sortPerceptualMatches(matches []PerceptualMatch) {
+	sort.SliceStable(matches, func(i, j int) bool {
+		if matches[i].Similarity != matches[j].Similarity {
+			return matches[i].Similarity > matches[j].Similarity
+		}
+		return matches[i].ContentID < matches[j].ContentID
+	})
+}
+
+// MetadataMatches is the metadata.json form of matches: never nil, so an encode
+// that found none records [] (checked, none) rather than omitting the field.
+func MetadataMatches(matches []PerceptualMatch) *[]MetadataPerceptualMatch {
+	out := make([]MetadataPerceptualMatch, 0, len(matches))
+	for _, m := range matches {
+		out = append(out, MetadataPerceptualMatch{ContentID: m.ContentID, Similarity: math.Round(m.Similarity*1000) / 1000})
+	}
+	return &out
 }

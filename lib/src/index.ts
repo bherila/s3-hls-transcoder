@@ -58,7 +58,7 @@ export { hashSource } from "./hasher.js";
 export { transcodedOutputExists, deleteByIdDirectory } from "./dest.js";
 
 // Output metadata
-export type { OutputMetadata } from "./metadata.js";
+export type { MetadataPerceptualMatch, OutputMetadata } from "./metadata.js";
 export { readMetadata, writeMetadata } from "./metadata.js";
 
 // Process spawn helper
@@ -104,7 +104,9 @@ export {
   uploadFingerprint,
   readFingerprint,
   deleteFingerprint,
-  findPerceptualMatch,
+  findPerceptualMatches,
+  metadataMatches,
+  MAX_RECORDED_PERCEPTUAL_MATCHES,
   fingerprintKey,
 } from "./fingerprintIndex.js";
 

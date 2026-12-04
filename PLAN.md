@@ -156,7 +156,7 @@ For each cron invocation:
    4. **Byte-hash dedup**: if `by-id/sha256:<hash>/master.m3u8` exists, write mapping pointing at it. Done.
    5. **Perceptual match**: load fingerprint index, compare against existing signatures within `PERCEPTUAL_THRESHOLD`:
       - No match → step 6.
-      - Match found → log the candidate and quality comparison, but do not reuse, repoint, or delete existing content.
+      - Matches found → log the best candidate and quality comparison, and record every match (≤ 20, best first) as `perceptualMatches` in `metadata.json` for ownership-aware consumers; never reuse, repoint, or delete existing content.
    6. **Acquire per-video lease** at `by-id/<id>/.processing`.
    7. **Transcode** to ABR ladder via ffmpeg. Output fMP4 segments + per-resolution playlists + master playlist.
    8. **Write** `metadata.json` + fingerprint file + mapping file. **Release per-video lease.**

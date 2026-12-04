@@ -170,19 +170,22 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 		return 0, err
 	}
 
-	// 9. Perceptual match (advisory only). Fingerprints do not prove that this
-	// source is authorized to affect the matched content, so a match is logged
-	// but never used to reuse, repoint, or delete existing output.
-	match, err := FindPerceptualMatch(ctx, a.destClient, dest, fp, a.cfg.PerceptualThreshold)
+	// 9. Perceptual matches (advisory only). Fingerprints do not prove that this
+	// source is authorized to affect the matched content, so matches are logged
+	// and recorded in metadata.json for an ownership-aware consumer, but never
+	// used to reuse, repoint, or delete existing output.
+	matches, err := FindPerceptualMatches(ctx, a.destClient, dest, contentID, fp, a.cfg.PerceptualThreshold)
 	if err != nil {
 		return 0, err
 	}
-	if match != nil {
+	if len(matches) > 0 {
+		match := matches[0]
 		a.logger.Info("perceptual match", Fields{
 			"sourceKey": source.Key, "matchedContentId": match.ContentID, "similarity": match.Similarity,
 			"stored":                Fields{"width": match.Entry.Width, "height": match.Entry.Height, "videoBitrateKbps": match.Entry.VideoBitrateKbps},
 			"incoming":              Fields{"width": probe.Width, "height": probe.Height, "bitrateKbps": probe.BitrateKbps},
 			"incomingHigherQuality": isHigherQuality(probe, match.Entry),
+			"matchCount":            len(matches),
 			"actedUpon":             false,
 			"reason":                "perceptual matches are advisory unless source ownership can be proven",
 			"dryRun":                a.cfg.PerceptualDryRun,
@@ -211,7 +214,7 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	}
 
 	// 13. Metadata + mapping.
-	md := OutputMetadata{ContentID: contentID, EncoderVersion: Version, EncodedAt: nowISO(), Source: MetadataSource{Width: probe.Width, Height: probe.Height, DurationSeconds: probe.DurationSeconds, BitrateKbps: probe.BitrateKbps, FrameRate: probe.FrameRate}, Ladder: ladder}
+	md := OutputMetadata{ContentID: contentID, EncoderVersion: Version, EncodedAt: nowISO(), Source: MetadataSource{Width: probe.Width, Height: probe.Height, DurationSeconds: probe.DurationSeconds, BitrateKbps: probe.BitrateKbps, FrameRate: probe.FrameRate}, Ladder: ladder, PerceptualMatches: MetadataMatches(matches)}
 	if err := WriteMetadata(ctx, a.destClient, dest, md); err != nil {
 		return 0, err
 	}

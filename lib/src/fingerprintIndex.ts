@@ -9,6 +9,7 @@ import {
   fingerprintSimilarity,
   type VideoFingerprint,
 } from "./fingerprint.js";
+import type { MetadataPerceptualMatch } from "./metadata.js";
 import { isNotFound } from "./s3.js";
 
 const INDEX_KEY = "fingerprints/index.json";
@@ -143,24 +144,31 @@ export interface PerceptualMatch {
   entry: FingerprintIndexEntry;
 }
 
+/** Caps how many matches an encode records in its metadata.json. */
+export const MAX_RECORDED_PERCEPTUAL_MATCHES = 20;
+
 /**
  * Linear scan of the fingerprint index. Pre-filters by frame-count ratio
- * (cheap) before downloading + comparing each blob (expensive). Returns the
- * best match at or above threshold, or null.
+ * (cheap) before downloading + comparing each blob (expensive). Returns every
+ * match at or above threshold, highest similarity first (ties by content ID),
+ * capped at MAX_RECORDED_PERCEPTUAL_MATCHES. The content being encoded (`self`)
+ * is skipped, so a re-encode never matches its own earlier fingerprint.
  *
  * O(N) for now; sufficient for hundreds of videos. For larger libraries,
  * a vector index (e.g., LSH) would be the natural extension.
  */
-export async function findPerceptualMatch(
+export async function findPerceptualMatches(
   client: S3Client,
   bucket: string,
+  self: string,
   incoming: VideoFingerprint,
   threshold: number,
-): Promise<PerceptualMatch | null> {
+): Promise<PerceptualMatch[]> {
   const index = await readIndex(client, bucket);
-  let best: PerceptualMatch | null = null;
+  const matches: PerceptualMatch[] = [];
 
   for (const entry of index.entries) {
+    if (entry.contentId === self) continue;
     const ratio =
       Math.min(entry.hashCount, incoming.hashes.length) /
       Math.max(entry.hashCount, incoming.hashes.length);
@@ -170,10 +178,27 @@ export async function findPerceptualMatch(
     if (!stored) continue;
 
     const similarity = fingerprintSimilarity(incoming, stored);
-    if (similarity >= threshold && (!best || similarity > best.similarity)) {
-      best = { contentId: entry.contentId, similarity, entry };
+    if (similarity >= threshold) {
+      matches.push({ contentId: entry.contentId, similarity, entry });
     }
   }
 
-  return best;
+  matches.sort((a, b) =>
+    a.similarity !== b.similarity
+      ? b.similarity - a.similarity
+      : a.contentId < b.contentId
+        ? -1
+        : a.contentId > b.contentId
+          ? 1
+          : 0,
+  );
+  return matches.slice(0, MAX_RECORDED_PERCEPTUAL_MATCHES);
+}
+
+/** The metadata.json form of matches: [] when an encode checked and found none. */
+export function metadataMatches(matches: PerceptualMatch[]): MetadataPerceptualMatch[] {
+  return matches.map((m) => ({
+    contentId: m.contentId,
+    similarity: Math.round(m.similarity * 1000) / 1000,
+  }));
 }

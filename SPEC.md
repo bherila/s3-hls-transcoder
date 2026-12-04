@@ -147,6 +147,8 @@ Two layers, applied in order:
 | **Byte-hash**  | SHA-256 of source bytes matches an existing `by-id/sha256:<hash>/` entry  | Always computed during download | Add a reference and write a mapping pointing at the existing entry. No transcode.                      |
 | **Perceptual** | dHash similarity ≥ `PERCEPTUAL_THRESHOLD` against an existing fingerprint | One ffmpeg pass per new video   | Advisory only: log candidate matches and quality comparison; do not reuse, repoint, or delete content. |
 
+Every perceptual match at or above the threshold (not just the best) is recorded in the new content's `metadata.json` as `perceptualMatches` — `[{contentId, similarity}]`, highest similarity first then content ID, at most 20, excluding the content itself; `[]` when none matched; absent for content encoded before the field existed. Only content already in the fingerprint index (encoded earlier) can appear, so consumers check both directions. The list is the hand-off to an ownership-aware consumer (see `docs/INTEGRATION.md`); the transcoder itself never acts on it.
+
 Perceptual matching is intentionally advisory because fingerprints do not prove tenant, owner, source-prefix, ACL, or exact-byte equivalence. A match must not cause mappings to be reused/repointed or existing outputs to be garbage-collected without an ownership-aware authorization design.
 
 `PERCEPTUAL_DRY_RUN=true` is retained as a configuration flag, but perceptual matches are always non-destructive.

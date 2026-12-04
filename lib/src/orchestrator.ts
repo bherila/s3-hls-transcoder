@@ -13,7 +13,8 @@ import { probeSource } from "./ffmpeg/probe.js";
 import { transcodeToHls } from "./ffmpeg/transcode.js";
 import { fingerprintVideo, serializeFingerprint } from "./fingerprint.js";
 import {
-  findPerceptualMatch,
+  findPerceptualMatches,
+  metadataMatches,
   uploadFingerprint,
   upsertIndexEntry,
   type FingerprintIndexEntry,
@@ -364,13 +365,16 @@ async function processSource(args: {
       });
       ensureBudgetRemaining(budgetEndsAt, "fingerprinting source");
 
-      // 8. Perceptual match.
-      const match = await findPerceptualMatch(
+      // 8. Perceptual matches (advisory only): logged and recorded in
+      // metadata.json for an ownership-aware consumer, never acted on here.
+      const matches = await findPerceptualMatches(
         destClient,
         pair.dest.bucket,
+        contentId,
         fingerprint,
         config.perceptualThreshold,
       );
+      const match = matches[0];
       if (match) {
         logger.info("perceptual match", {
           sourceKey: source.key,
@@ -383,6 +387,7 @@ async function processSource(args: {
           },
           incoming: { width: probe.width, height: probe.height, bitrateKbps: probe.bitrateKbps },
           incomingHigherQuality: isHigherQuality(probe, match.entry),
+          matchCount: matches.length,
           actedUpon: false,
           reason: "perceptual matches are advisory unless source ownership can be proven",
           dryRun: config.perceptualDryRun,
@@ -439,6 +444,7 @@ async function processSource(args: {
           durationSeconds: probe.durationSeconds,
         },
         ladder: effectiveLadder,
+        perceptualMatches: metadataMatches(matches),
       };
       if (probe.bitrateKbps !== undefined) metadata.source.bitrateKbps = probe.bitrateKbps;
       await writeMetadata(destClient, pair.dest.bucket, metadata);

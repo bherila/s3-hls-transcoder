@@ -113,6 +113,37 @@ source's orientation, so a portrait video's renditions are portrait. Useful for 
 duration badge without touching the source file. Read it through `hlsRoot`'s
 directory rather than assembling the key from `contentId`.
 
+### Optional: near-duplicate videos (`perceptualMatches`)
+
+Every encode records which earlier content in the same destination looked the
+same, so an app can flag a re-upload or a re-encode of a video it already has:
+
+```json
+"perceptualMatches": [
+  { "contentId": "sha256:9b1f…", "similarity": 0.982 },
+  { "contentId": "sha256:04ac…", "similarity": 0.951 }
+]
+```
+
+- Each entry is another content ID whose MPEG-7 video signature was at least
+  `PERCEPTUAL_THRESHOLD` similar at encode time (`similarity` is 0–1, three
+  decimals), highest first, at most 20. The content itself is never listed.
+- **Absent** means the content was encoded before the field existed (unknown).
+  **`[]`** means it was checked and nothing matched. A later scene-analysis
+  rewrite of `metadata.json` keeps the list.
+- It only names content encoded **earlier**: an older video's list never names a
+  newer one. To catch every pair, store the list with the video and check both
+  directions: does this video's list name one you hold, and does any stored
+  list name this video's content ID?
+- **Advisory, and not scoped to an owner.** The fingerprint index spans the
+  whole destination bucket, so a list can name content uploaded by anyone whose
+  sources feed that bucket. Relate a match only to videos the same owner (or
+  whatever your app's isolation boundary is) already holds, and never reveal
+  that someone else has a similar video. The transcoder itself never reuses,
+  repoints or deletes content because of a match.
+- Byte-identical sources are a different, exact signal: they resolve to the
+  same `contentId` (and share one HLS tree), so compare content IDs for those.
+
 ## 3. Processing, ready, and failed
 
 The transcoder has no callback and no queue you can inspect. State is derived
