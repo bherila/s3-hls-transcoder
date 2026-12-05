@@ -269,7 +269,7 @@ Each pair JSON object:
 | `SOURCE_ACCESS_KEY_ID`        |    †     | —                    | Also acts as env-level fallback in BUCKETS_CONFIG                             |
 | `SOURCE_SECRET_ACCESS_KEY`    |    †     | —                    | Also env-level fallback                                                       |
 | `SOURCE_REGION`               |    no    | `auto`               |                                                                               |
-| `SOURCE_PREFIX`               |    no    | ``                   | Limit scan to this prefix (single-pair fallback only)                         |
+| `SOURCE_PREFIX`               |    no    | ``                   | Scan and clean up only this prefix; end it in `/` (INTEGRATION.md §1a)        |
 | `SOURCE_EXCLUDE_PREFIX`       |    no    | —                    | Source-bucket prefix of exclusion markers (single-pair only; SPEC §1.1a)      |
 | `DEST_BUCKET`                 |    †     | —                    |                                                                               |
 | `DEST_ENDPOINT`               |    †     | —                    |                                                                               |

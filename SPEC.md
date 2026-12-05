@@ -16,7 +16,7 @@ The source bucket is **read-only**. The system performs `HEAD`, `GET`, and `LIST
 
 A source object is considered a video if its key's basename has one of the following extensions (case-insensitive): `.mp4`, `.mov`, `.mkv`, `.webm`, `.avi`, `.m4v`, `.mpg`, `.mpeg`, `.wmv`, `.flv`, `.ogv`, `.3gp`, `.ts`, `.m2ts`. Non-video keys are silently skipped during scanning.
 
-If `SOURCE_PREFIX` (single-pair) or `source.prefix` (multi-pair) is set, only keys under that prefix are scanned.
+If `SOURCE_PREFIX` (single-pair) or `source.prefix` (multi-pair) is set, only keys under that prefix are scanned. The value is a plain string prefix, used as configured (no normalization), so it should end in `/`. A pair's scan checkpoint records the prefix: a checkpoint written for another prefix is discarded and the next pass starts from the beginning. Cleanup ignores mappings whose source key is outside the prefix (§6), but they still count as live references to their content (§6 step 5), so narrowing a prefix leaves them, and the output they reference, in place until they are retired under the wider prefix ([INTEGRATION.md §1a](./docs/INTEGRATION.md#1a-scanning-part-of-the-bucket-source_prefix)).
 
 ### 1.1a Source exclusion markers
 
