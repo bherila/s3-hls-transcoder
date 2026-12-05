@@ -31,8 +31,8 @@ Three rules follow from that picture, and everything else is detail:
 ## 1. Uploading a source object
 
 Put the file anywhere in the source bucket (or under the configured
-`SOURCE_PREFIX`, if the deployment restricts the scan to a subtree). Directory
-structure is up to you; it is preserved in the mapping path.
+`SOURCE_PREFIX`, if the deployment restricts the scan to a subtree; see §1a).
+Directory structure is up to you; it is preserved in the mapping path.
 
 **The key must end in a recognized video extension**, matched case-insensitively
 on the basename:
@@ -53,6 +53,61 @@ is the reason destination buckets have to be unique per run.
 **Replacing a file:** upload over the same key. The transcoder detects the new
 ETag and size and re-transcodes, then repoints the mapping. Until it does, the
 mapping still resolves to the old output — see §3 for detecting that window.
+
+## 1a. Scanning part of the bucket (`SOURCE_PREFIX`)
+
+A deployment can limit a pair to one subtree of the source bucket with
+`SOURCE_PREFIX` (single pair) or `source.prefix` (per pair in
+`BUCKETS_CONFIG`). Keys outside it are never listed, read or transcoded, and
+the cleanup pass ignores their mappings (§4).
+
+**End it with a slash.** The value is matched as a plain string prefix, with no
+normalization: `uploads/reviewed` also matches `uploads/reviewed-thumbnails/…`
+and `uploads/reviewed-old/…`. Write `uploads/reviewed/`.
+
+**Transcoding only vetted copies.** An app that reviews uploads before
+publishing them can keep raw uploads out of the transcoder entirely. Upload
+anywhere outside the prefix; once a file may be processed (accepted for review,
+say), the app copies it to a key under the prefix and never changes that copy.
+Set the prefix to that subtree. Then:
+
+- An upload is never transcoded until the app copies it in, however long it
+  sits in the bucket.
+- The mapping is keyed by the **copy's** key (`mappings/<copy-key>.json`), so the
+  app looks up that key, not the upload's.
+- Withdrawing the video is deleting the copy (§4), or writing an exclusion
+  marker for the copy's key (§4a) if the copy must stay.
+- A copy is a new object, so it costs storage. It does not cost a second
+  transcode when the same bytes were already transcoded under another key: both
+  keys resolve to the same `contentId` and share one HLS tree (§2).
+
+**Changing the prefix.** Pick the prefix before the first run if you can.
+Changing it later has three effects:
+
+1. **The scan starts over.** The saved scan position belongs to the old prefix,
+   so the next pass scans the new prefix from the start. Keys whose mapping is
+   still current are only checked, not transcoded again.
+2. **Old mappings outside the new prefix are left behind.** Cleanup only
+   considers mappings under the configured prefix. A mapping outside it is never
+   removed, even if its source is deleted or excluded later.
+3. **Those mappings keep their output alive.** Cleanup keeps a `by-id/` tree while
+   any mapping still points at it, wherever that mapping is. If a mapping left
+   outside the new prefix shares content with a copy inside it, deleting the
+   copy no longer removes the output. It also stays reachable by anyone who
+   already has its `hlsRoot` URL.
+
+To narrow the prefix without leaving mappings behind, retire them first, while
+the old, wider prefix is still configured and `CLEANUP_DELETED_SOURCES=true`.
+Write an exclusion marker (§4a) for, or delete, every source outside the new
+prefix that has a mapping, then let one cleanup pass run. A pass with
+`CLEANUP_DRY_RUN=true` first shows what it will delete. Cleanup deletes those
+mappings, and deletes their output too unless a mapping under the new prefix
+still points at the same content. Only then set the narrower prefix. After
+that, the markers for keys outside the prefix are never read again.
+
+The image worker (§6) reads the same configuration, so its prefix and its
+cleanup of `image-mappings/` follow the same rules (it keeps no shared output,
+so effect 3 does not apply to it).
 
 ## 2. Resolving a playable stream
 
@@ -550,6 +605,8 @@ times. Native Safari HLS has not been checked yet.
 - [ ] A video that must stay in the source bucket but stop being served gets an
       exclusion marker (`<excludePrefix><sourceKey>.json`), if the deployment
       sets an exclude prefix.
+- [ ] A `SOURCE_PREFIX` ends in `/`. If it is ever narrowed, the mappings
+      outside the new prefix are retired first (§1a).
 - [ ] `errors/<source-key>.json` is surfaced somewhere an operator will see it.
 - [ ] The destination bucket has CORS for the player origins, and cache headers
       that distinguish `by-id/` from `mappings/`.
