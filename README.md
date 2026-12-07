@@ -1,17 +1,15 @@
 # s3-hls-transcoder
 
-Self-hosted video transcoder. Watches an S3-compatible source bucket and produces HLS streaming output in a destination bucket. Designed to run on **AWS Lambda**, **Cloudflare Containers**, or any **local / VPS / AWS Lightsail** host on a cron schedule. No per-minute pricing.
+Self-hosted video transcoder. Watches an S3-compatible source bucket and produces HLS streaming output in a destination bucket. Written in Go; runs as a container (or a plain binary) on any host, as a cron one-shot, a poll loop, or woken by Redis or HTTP. No per-minute pricing.
 
 ## Structure
 
-- [`lib/`](./lib) — shared transcoding logic (the real work)
-- [`aws/`](./aws) — AWS Lambda entrypoint
-- [`cloudflare/`](./cloudflare) — Cloudflare Containers entrypoint
-- [`local/`](./local) — local / VPS / AWS Lightsail cron entrypoint
+- [`core/`](./core) — shared logic: configuration, locking, scanning, mappings, ffmpeg and image pipelines
+- [`cmd/`](./cmd) — the three worker entrypoints
 
-### Workers
+## Workers
 
-The Go core (`core/`) backs two entrypoints under `cmd/`, sharing the same
+The Go core (`core/`) backs three entrypoints under `cmd/`, sharing the same
 configuration, dest-bucket locking, source scanning, per-source mapping cache,
 error tombstones, runtime budget, and trigger modes (cron one-shot / poll /
 wake on Redis or an HTTP endpoint — see `core.Serve` and
@@ -39,36 +37,33 @@ wake on Redis or an HTTP endpoint — see `core.Serve` and
 For a single resource-limited Go worker serving independent bucket pairs, see
 [Multi-tenant operation](./docs/MULTI_TENANT.md).
 
-Each package has its own README with platform-specific setup. Configuration is via environment variables; see [`local/.env.sample`](./local/.env.sample) for the canonical list.
+Configuration is via environment variables; see [`.env.sample`](./.env.sample) for the canonical list.
 
 ## Prerequisites
 
-- **Node.js 22+**
-- **pnpm 12.11.2** (`npm install -g pnpm@12.11.2`, or via Corepack)
-- **ffmpeg** on `PATH` (only needed for the `local` entrypoint; the `aws` and `cloudflare` Dockerfiles vendor it)
+- **Go 1.24+**
+- **ffmpeg** on `PATH` for the transcoder and frame grabber (the Docker images include it)
 - An **S3-compatible source bucket** (R2, S3, MinIO, …) with at least one video, and a **separate** destination bucket. Startup rejects source/destination sharing the same endpoint + bucket name, even with disjoint configured prefixes, because output paths are bucket-global.
 
-## First-time setup
+## Build and test
 
 ```sh
-git clone <repo> s3-hls-transcoder
-cd s3-hls-transcoder
-pnpm install
-pnpm build
-pnpm test          # 53 unit tests
+go build ./...
+go test ./... -race
 ```
 
-## Quickstart — first transcode (local)
+Some tests transcode real files and need `ffmpeg` (and `imagemagick` for the image-border tests); set `REQUIRE_FFMPEG=1` / `REQUIRE_IMAGEMAGICK=1` to fail instead of skip when they are missing. See [TESTING.md](./TESTING.md).
 
-The fastest path from zero to a playable HLS manifest:
+## Quickstart — first transcode
 
 ```sh
-cp local/.env.sample local/.env
-# edit local/.env: fill SOURCE_* and DEST_* (bucket, endpoint, keys)
-pnpm --filter @s3-hls-transcoder/local dev
+cp .env.sample .env
+# edit .env: fill SOURCE_* and DEST_* (bucket, endpoint, keys)
+set -a; . ./.env; set +a
+go run ./cmd/transcoder
 ```
 
-This runs one transcoding pass against the buckets in `.env` and exits. After it finishes, find your output at:
+With no wake source and no poll interval this runs one pass and exits. After it finishes, find your output at:
 
 ```
 <DEST_BUCKET>/mappings/<your-source-path>.json     ← contains hlsRoot
@@ -77,7 +72,7 @@ This runs one transcoding pass against the buckets in `.env` and exits. After it
 
 Test with hls.js, Safari (native HLS), or `ffplay` against a presigned/public URL of the master playlist.
 
-For ongoing operation, see the per-platform deploy guides below.
+For ongoing operation, run the published Docker image ([`Dockerfile`](./Dockerfile), [`Dockerfile.imagehasher`](./Dockerfile.imagehasher)) under your own supervisor (systemd, Docker restart policy, cron).
 
 ## Quick reference
 
@@ -87,7 +82,5 @@ For ongoing operation, see the per-platform deploy guides below.
 | Understand the architecture                     | [PLAN.md](./PLAN.md)                           |
 | Read the behavioral specification               | [SPEC.md](./SPEC.md)                           |
 | See deferred features                           | [FUTURE.md](./FUTURE.md)                       |
-| Run the transcoder on Lambda                    | [aws/README.md](./aws/README.md)               |
-| Run the transcoder on Cloudflare                | [cloudflare/README.md](./cloudflare/README.md) |
-| Run the transcoder locally / on VPS / Lightsail | [local/README.md](./local/README.md)           |
-| Develop or test the shared lib                  | [lib/README.md](./lib/README.md)               |
+| Run one worker for several independent apps     | [docs/MULTI_TENANT.md](./docs/MULTI_TENANT.md) |
+| Test and CI                                     | [TESTING.md](./TESTING.md)                     |

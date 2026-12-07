@@ -14,9 +14,8 @@ permissions:
   contents: read
 
 jobs:
-  # Pull requests that only change documentation skip the Go and integration
-  # jobs and run just the Prettier check, which covers Markdown. Pushes to main
-  # and manual runs always run everything.
+  # Pull requests that only change documentation skip the Go job. Pushes to
+  # main and manual runs always run everything.
   #
   # Everything fails open: jobs skip only on an explicit code=false. If this
   # job fails, its output is empty and every job still runs, so a broken
@@ -82,73 +81,3 @@ jobs:
         env:
           REQUIRE_FFMPEG: "1"
           REQUIRE_IMAGEMAGICK: "1"
-
-  node:
-    needs: changes
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    env:
-      CODE_CHANGED: ${{ needs.changes.outputs.code }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 12.26.0
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: pnpm
-
-      - run: pnpm install --frozen-lockfile
-
-      - run: pnpm format:check
-
-      - if: env.CODE_CHANGED != 'false'
-        run: pnpm lint
-
-      - if: env.CODE_CHANGED != 'false'
-        run: pnpm test:dependencies
-
-      # Build first: the entrypoint and integration packages typecheck against
-      # lib/dist, not lib/src.
-      - if: env.CODE_CHANGED != 'false'
-        run: pnpm build
-
-      - if: env.CODE_CHANGED != 'false'
-        run: pnpm typecheck
-
-      - if: env.CODE_CHANGED != 'false'
-        run: pnpm test
-
-  integration:
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-
-      # The suite transcodes real fixtures; MinIO comes from Testcontainers,
-      # which uses the runner's Docker daemon.
-      - name: Install ffmpeg
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
-
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 12.26.0
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: pnpm
-
-      - run: pnpm install --frozen-lockfile
-
-      - run: pnpm --filter @s3-hls-transcoder/lib build
-
-      - name: Run integration tests
-        run: pnpm --filter @s3-hls-transcoder/integration test
-        env:
-          INTEGRATION: "1"

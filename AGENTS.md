@@ -6,25 +6,23 @@ Project: HLS video transcoder for S3-compatible buckets. Read **[PLAN.md](./PLAN
 
 ## Stack
 
-- Node 22+, TypeScript (ESM), pnpm workspaces.
-- ffmpeg as a native binary (not wasm). Spawn directly via `child_process`.
-- AWS SDK v3 (`@aws-sdk/client-s3`) for both source and destination — works against R2, S3, MinIO.
-- Vitest for tests.
+- Go 1.24+. All logic is in `core/`; `cmd/` holds the thin worker entrypoints (`transcoder`, `framegrabber`, `imagehasher`).
+- ffmpeg as a native binary, spawned directly. ImageMagick and the PDQ hasher for images.
+- AWS SDK for Go v2 for both source and destination — works against R2, S3, MinIO.
+- Standard `testing` package. `gofmt`, `go vet` and `go test ./... -race` must pass.
 
 ## Layout
 
 ```
-lib/         ← all real logic; exported from a single index
-aws/         ← AWS Lambda container image entrypoint
-cloudflare/  ← Cloudflare Containers entrypoint
-local/       ← cron entrypoint (laptop / VPS / AWS Lightsail)
+core/   ← all real logic (config, locks, scan, mappings, ffmpeg/image pipelines, Serve loop)
+cmd/    ← worker entrypoints: transcoder, framegrabber, imagehasher
 ```
 
-Entrypoints depend on `lib` via `workspace:*` and call into it; they only contain platform glue.
+There was a TypeScript implementation (Lambda / Cloudflare Containers / local cron); it was removed on 2026-12-07 because only the Go workers ran in production. Do not reintroduce a second implementation.
 
 ## Bucket conventions
 
-- Configuration supports **multiple source/destination pairs** in a single run. TypeScript processes pairs sequentially; Go processes one source per pair per round, with one active pipeline and durable tenant/source progress across runs. Each pair has independent credentials with cascade: bucket-level → pair-level → env-level (`SOURCE_*` / `DEST_*`). See `docs/MULTI_TENANT.md`.
+- Configuration supports **multiple source/destination pairs** in a single run. One source per pair is processed per round, with one active pipeline and durable tenant/source progress across runs. Each pair has independent credentials with cascade: bucket-level → pair-level → env-level (`SOURCE_*` / `DEST_*`). See `docs/MULTI_TENANT.md`.
 - **Overlap is rejected at startup**: no source bucket may share endpoint + bucket-name with any destination, even with disjoint configured prefixes, because outputs are bucket-global. Source-vs-source is allowed, but destination buckets must be unique per run.
 - Source bucket: **read-only**. Never modify, delete, or move source files.
 - Destination layout (full tree in PLAN.md):
@@ -38,7 +36,7 @@ Entrypoints depend on `lib` via `workspace:*` and call into it; they only contai
 
 - Global single-runner lock + per-video lease, both via S3 conditional PUT (`If-None-Match: *`).
 - Three time values: `MAX_RUNTIME_SECONDS` (platform cap), self-imposed budget (`× 0.75`), lock TTL (`× 1.5`).
-- Lambda binding constraint: 900s hard cap. CF Containers / local: configurable, default 3600s.
+- `MAX_RUNTIME_SECONDS` defaults to 3600s and is configurable.
 
 ## Dedup
 
@@ -50,8 +48,7 @@ H.264 Main + AAC. Default rungs: 360p / 480p / 720p / 1080p, named for their **s
 
 ## Conventions
 
-- ESM throughout. `"type": "module"` in every package.json.
-- `.env` for local dev only — never committed. The canonical `.env.sample` lives in `local/`; aws/cloudflare get config from platform-native sources but the same variable names.
+- `.env` for local dev only — never committed. The canonical `.env.sample` is at the repository root.
 - Errors fail loud — don't swallow exceptions in pipeline code. The lock+lease design makes retry safe.
 - Don't add backwards-compat shims; this is a fresh project. If a design changes, change it.
 
@@ -62,4 +59,4 @@ H.264 Main + AAC. Default rungs: 360p / 480p / 720p / 1080p, named for their **s
 - App-integrator contract (what a consuming app must do): [docs/INTEGRATION.md](./docs/INTEGRATION.md)
 - Testing guide (how to run, mock strategy, what's covered): [TESTING.md](./TESTING.md)
 - Deferred features: [FUTURE.md](./FUTURE.md)
-- Per-platform setup: each entrypoint's `README.md`
+- Running a worker: [README.md](./README.md) and the Dockerfiles
