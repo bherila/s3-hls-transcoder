@@ -431,12 +431,12 @@ func TestSceneThumbnailsPropagateRealFailuresButSkipMissingFrames(t *testing.T) 
 	dir := t.TempDir()
 	clip := sceneTestClip(t, dir)
 
-	written, err := extractSceneThumbnails(context.Background(), clip, filepath.Join(dir, "past"), []int64{60_000_000})
+	written, err := extractSceneThumbnails(context.Background(), clip, filepath.Join(dir, "past"), []int64{60_000_000}, nil)
 	if err != nil || len(written) != 0 {
 		t.Fatalf("a point past the end should just get no thumbnail: written=%v err=%v", written, err)
 	}
 
-	_, err = extractSceneThumbnails(context.Background(), filepath.Join(dir, "missing.mp4"), filepath.Join(dir, "broken"), []int64{1_000_000})
+	_, err = extractSceneThumbnails(context.Background(), filepath.Join(dir, "missing.mp4"), filepath.Join(dir, "broken"), []int64{1_000_000}, nil)
 	if err == nil || errors.Is(err, errNoFrame) {
 		t.Fatalf("an ffmpeg failure must be returned, got %v", err)
 	}

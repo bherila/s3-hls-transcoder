@@ -168,8 +168,11 @@ ffmpeg processes still consume resources independently.
   Tenant-specific queues, wake tokens and per-tenant encode policies are not
   introduced here. One shared HTTP token should be kept within trusted callers.
 - Ladder, cleanup, re-encode and tombstone options apply to every configured pair.
-  Use a separate worker when those policies must differ. Exclusion markers are
-  the exception: `source.excludePrefix` is per pair, its markers are listed with
+  Use a separate worker when those policies must differ. Black-bar removal is
+  set per pair: `AUTO_CROP` is the default, and a pair's root-level `autoCrop`
+  (`off`, `detect` or `on`) overrides it. `AUTO_CROP_BACKFILL` applies to every
+  pair whose mode is not `off`. Exclusion markers are also an exception:
+  `source.excludePrefix` is per pair, its markers are listed with
   that pair's source credentials once per pass, and a failed listing skips only
   that pair (processing and cleanup) for the pass.
 

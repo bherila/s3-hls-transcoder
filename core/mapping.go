@@ -27,6 +27,11 @@ type SourceMapping struct {
 	HLSRoot            string `json:"hlsRoot"`
 	EncodedAt          string `json:"encodedAt"`
 	EncoderVersion     string `json:"encoderVersion"`
+	// AutoCropCheck records the AUTO_CROP mode and detector version this key's
+	// content was last encoded or checked under ("on/1"); empty when off. An
+	// opaque worker stamp: AUTO_CROP_BACKFILL re-checks keys whose stamp
+	// differs from the pair's current mode.
+	AutoCropCheck string `json:"autoCropCheck,omitempty"`
 }
 
 // MappingKey is the dest-bucket key for a source key's mapping.

@@ -168,6 +168,44 @@ source's orientation, so a portrait video's renditions are portrait. Useful for 
 duration badge without touching the source file. Read it through `hlsRoot`'s
 directory rather than assembling the key from `contentId`.
 
+### Optional: black bars removed (`autoCrop`)
+
+With `AUTO_CROP=on` (Go worker), a video whose picture has black bars baked in
+(a letterboxed film, 4:3 inside 16:9, a phone clip saved in a landscape frame)
+is encoded without them. With `AUTO_CROP=detect` the bars are only measured. A
+measured video's `metadata.json` says what was found:
+
+```json
+"autoCrop": {
+  "mode": "on",
+  "detectorVersion": 1,
+  "frameWidth": 1920,
+  "frameHeight": 1080,
+  "samples": 240,
+  "crop": { "x": 0, "y": 138, "width": 1920, "height": 804 },
+  "applied": true
+}
+```
+
+- `crop` is in the source's upright, decoded frame (`frameWidth`×`frameHeight`),
+  or `null` when there were no bars worth removing. `applied` says whether the
+  stream was encoded from it.
+- **Absent** means the video was never measured (`AUTO_CROP=off`, encoded
+  earlier, or the measurement failed).
+- When `applied` is true, the stream's aspect ratio is the picture's, not the
+  source's. `ladder` holds the real output sizes; `source.width`/`height` still
+  describe the uploaded frame. Size a player or poster from `ladder`, or simply
+  let the player follow the stream.
+- **Images made from the source still show the bars.** A poster or thumbnail an
+  app cut from the source file itself keeps them; the transcoder's own frames
+  (scene thumbnails, `frames/`) come from the cropped picture. An app that wants
+  matching posters can apply `crop` (scaled from `frameWidth`×`frameHeight` to
+  its image) or take its poster from a `frames/` request.
+- With `AUTO_CROP_BACKFILL=true`, earlier videos are checked too, and under
+  `on` the ones with bars are re-encoded in place: same `contentId` and
+  `hlsRoot`, new playlists and segments (see [Caching](#caching)). Mappings
+  record the check as `autoCropCheck`, which apps can ignore.
+
 ### Optional: near-duplicate videos (`perceptualMatches`)
 
 Every encode records which earlier content in the same destination looked the
@@ -368,11 +406,11 @@ content.
 
 The two prefixes want opposite policies:
 
-| Keys                                   | Cache                                                                                                                                                       |
-| -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `by-id/` media (`*.m4s`, `init_*.mp4`) | Long and immutable. Names are unique to each encode (encoder version + random generation), so the bytes at a key never change.                              |
-| `by-id/` `*.m3u8`, `metadata.json`     | Short, or revalidated. Rewritten once when an output is re-encoded in place (`REENCODE_BELOW_VERSION`); new media is uploaded first and `master.m3u8` last. |
-| `mappings/`                            | Short, or revalidated. A mapping is rewritten when a source is replaced or re-transcoded.                                                                   |
+| Keys                                   | Cache                                                                                                                                                                        |
+| -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `by-id/` media (`*.m4s`, `init_*.mp4`) | Long and immutable. Names are unique to each encode (encoder version + random generation), so the bytes at a key never change.                                               |
+| `by-id/` `*.m3u8`, `metadata.json`     | Short, or revalidated. Rewritten when an output is re-encoded in place (`REENCODE_BELOW_VERSION`, `AUTO_CROP_BACKFILL`); new media is uploaded first and `master.m3u8` last. |
+| `mappings/`                            | Short, or revalidated. A mapping is rewritten when a source is replaced or re-transcoded.                                                                                    |
 
 A CDN in front of `by-id/` is worth having: segment requests dominate, and they
 are perfectly cacheable. A re-encode in place never overwrites media, so a client

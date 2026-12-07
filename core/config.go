@@ -38,6 +38,10 @@ type BucketPair struct {
 	Name   string
 	Source BucketConfig
 	Dest   BucketConfig
+	// AutoCrop is this pair's black-bar mode: its own `autoCrop` setting, else
+	// AUTO_CROP. Destinations are unique per run, so a content's output never
+	// depends on which pair encoded it.
+	AutoCrop AutoCropMode
 }
 
 // LadderRung is one ABR rung.
@@ -75,8 +79,13 @@ type Config struct {
 	SceneThumbnailThreshold float64
 	SceneBackfill           bool
 	SceneBackfillMaxPerRun  int
-	LogLevel                LogLevel
-	Platform                Platform
+	// AutoCrop is the default black-bar mode (AUTO_CROP); each pair carries
+	// the resolved mode. AutoCropBackfill re-checks content encoded or checked
+	// under another mode (see autoCropBackfillNeedsReencode).
+	AutoCrop         AutoCropMode
+	AutoCropBackfill bool
+	LogLevel         LogLevel
+	Platform         Platform
 	// Warnings are non-fatal configuration findings, logged by the
 	// entrypoint once its logger exists.
 	Warnings []string
@@ -108,6 +117,15 @@ func LoadConfig(platform Platform) (*Config, error) {
 	warnings, err := validateExcludePrefixes(pairs)
 	if err != nil {
 		return nil, err
+	}
+	autoCrop, err := ParseAutoCropMode(os.Getenv("AUTO_CROP"))
+	if err != nil {
+		return nil, fmt.Errorf("AUTO_CROP %w", err)
+	}
+	for i := range pairs {
+		if pairs[i].AutoCrop == "" {
+			pairs[i].AutoCrop = autoCrop
+		}
 	}
 	ladder, err := parseLadder(os.Getenv("HLS_LADDER"))
 	if err != nil {
@@ -194,6 +212,8 @@ func LoadConfig(platform Platform) (*Config, error) {
 		SceneThumbnailThreshold: sceneThumbnailThreshold,
 		SceneBackfill:           os.Getenv("SCENE_BACKFILL") == "true",
 		SceneBackfillMaxPerRun:  int(sceneBackfillMax),
+		AutoCrop:                autoCrop,
+		AutoCropBackfill:        os.Getenv("AUTO_CROP_BACKFILL") == "true",
 		LogLevel:                logLevel,
 		Platform:                platform,
 		Warnings:                warnings,
@@ -217,6 +237,8 @@ type pairInput struct {
 	AccessKeyID     string       `json:"accessKeyId"`
 	SecretAccessKey string       `json:"secretAccessKey"`
 	Region          string       `json:"region"`
+	// AutoCrop overrides AUTO_CROP for this pair: off, detect or on.
+	AutoCrop string `json:"autoCrop"`
 }
 
 // loadPairs resolves bucket pairs in priority order: BUCKETS_CONFIG_FILE,
@@ -260,7 +282,13 @@ func parseBucketsConfigJSON(raw []byte, sourceName string) ([]BucketPair, error)
 		if err != nil {
 			return nil, err
 		}
-		pairs = append(pairs, BucketPair{Name: in.Name, Source: src, Dest: dst})
+		pair := BucketPair{Name: in.Name, Source: src, Dest: dst}
+		if strings.TrimSpace(in.AutoCrop) != "" {
+			if pair.AutoCrop, err = ParseAutoCropMode(in.AutoCrop); err != nil {
+				return nil, fmt.Errorf("%s[%d].autoCrop %w", sourceName, i, err)
+			}
+		}
+		pairs = append(pairs, pair)
 	}
 	return pairs, nil
 }
