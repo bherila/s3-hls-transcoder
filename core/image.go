@@ -40,6 +40,15 @@ type ImageMapping struct {
 	Quality            int    `json:"quality"`
 	HashedAt           string `json:"hashedAt"`
 	HasherVersion      string `json:"hasherVersion"`
+	// Border is the solid-border measurement (IMAGE_BORDER_DETECTION); absent
+	// when the image was not measured.
+	Border *ImageBorder `json:"border,omitempty"`
+}
+
+// borderCurrent reports whether a mapping already carries a measurement by
+// the current border detector.
+func (m *ImageMapping) borderCurrent() bool {
+	return m != nil && m.Border != nil && m.Border.DetectorVersion >= ImageBorderDetectorVersion
 }
 
 // ImageMappingKey is the dest-bucket key for a source key's PDQ mapping.
@@ -155,13 +164,20 @@ func processImage(ctx context.Context, a pairArgs, source SourceObject) (process
 	if err != nil {
 		return 0, err
 	}
+	// With IMAGE_BORDER_DETECTION, a hashed image not yet measured by the
+	// current border detector is downloaded again and only measured: its
+	// hash is kept as it is.
+	measureOnly := false
 	if IsCachedImageMapping(existing, source.ETag, source.Size) {
-		a.logger.Debug("image mapping cache hit", Fields{"sourceKey": source.Key})
-		return outcomeCached, nil
+		if !a.cfg.ImageBorderDetection || existing.borderCurrent() {
+			a.logger.Debug("image mapping cache hit", Fields{"sourceKey": source.Key})
+			return outcomeCached, nil
+		}
+		measureOnly = true
 	}
 
 	// 2. Tombstone check — skip a deterministically-broken source version.
-	if a.cfg.ErrorTombstones {
+	if a.cfg.ErrorTombstones && !measureOnly {
 		tomb, err := ReadTombstone(ctx, a.destClient, dest, source.Key)
 		if err != nil {
 			return 0, err
@@ -188,8 +204,32 @@ func processImage(ctx context.Context, a pairArgs, source SourceObject) (process
 	// dedup is the app's job — but it streams to disk in one pass, which is what
 	// the hasher needs).
 	a.logger.Info("downloading image", Fields{"sourceKey": source.Key, "sizeBytes": source.Size})
-	if _, err := DownloadAndHash(ctx, a.sourceClient, a.pair.Source.Bucket, source.Key, localSource); err != nil {
+	dl, err := DownloadAndHash(ctx, a.sourceClient, a.pair.Source.Bucket, source.Key, localSource)
+	if err != nil {
+		if measureOnly && ctx.Err() == nil {
+			// The image is already hashed: a failed border check must not
+			// count against it. A later sweep tries again.
+			a.logger.Warn("image border check skipped; download failed", Fields{"sourceKey": source.Key, "error": err.Error()})
+			return outcomeCached, nil
+		}
 		return 0, err
+	}
+
+	if measureOnly {
+		if dl.ETag != existing.SourceEtag || dl.Bytes != existing.SourceSize {
+			// Replaced since it was listed: the next sweep hashes the new
+			// bytes, and its border with them.
+			a.logger.Info("image changed before its border check; leaving it to the next sweep", Fields{"sourceKey": source.Key})
+			return outcomeCached, nil
+		}
+		m := *existing
+		if m.Border, err = measureImageBorder(ctx, a, localSource, tempDir, source.Key); err != nil {
+			return 0, err
+		}
+		if err := WriteImageMapping(ctx, a.destClient, dest, m); err != nil {
+			return 0, err
+		}
+		return outcomeTranscoded, nil
 	}
 
 	// 4. PDQ hash.
@@ -199,7 +239,15 @@ func processImage(ctx context.Context, a pairArgs, source SourceObject) (process
 	}
 	a.logger.Info("hashed image", Fields{"sourceKey": source.Key, "quality": result.Quality})
 
-	// 5. Write mapping.
+	// 5. Border (IMAGE_BORDER_DETECTION).
+	var border *ImageBorder
+	if a.cfg.ImageBorderDetection {
+		if border, err = measureImageBorder(ctx, a, localSource, tempDir, source.Key); err != nil {
+			return 0, err
+		}
+	}
+
+	// 6. Write mapping.
 	m := ImageMapping{
 		SourceKey: source.Key, SourceBucket: a.pair.Source.Bucket, SourceEndpoint: a.pair.Source.Endpoint,
 		SourceEtag: source.ETag, SourceSize: source.Size,
@@ -208,6 +256,7 @@ func processImage(ctx context.Context, a pairArgs, source SourceObject) (process
 		Quality:            result.Quality,
 		HashedAt:           nowISO(),
 		HasherVersion:      Version,
+		Border:             border,
 	}
 	if err := WriteImageMapping(ctx, a.destClient, dest, m); err != nil {
 		return 0, err
@@ -215,4 +264,21 @@ func processImage(ctx context.Context, a pairArgs, source SourceObject) (process
 
 	clearTombstone(ctx, a, source.Key)
 	return outcomeTranscoded, nil
+}
+
+// measureImageBorder measures a downloaded image's border. An image that
+// cannot be measured gets a measurement carrying the error, so it is not
+// downloaded again on every sweep and never fails the source: the border is
+// a cosmetic matter. Only cancellation is returned as an error.
+func measureImageBorder(ctx context.Context, a pairArgs, localSource, workDir, sourceKey string) (*ImageBorder, error) {
+	border, err := DetectImageBorder(ctx, localSource, workDir)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		a.logger.Warn("image border detection failed", Fields{"sourceKey": sourceKey, "error": err.Error()})
+		return &ImageBorder{DetectorVersion: ImageBorderDetectorVersion, Error: tail(err.Error(), 300)}, nil
+	}
+	a.logger.Info("measured image border", Fields{"sourceKey": sourceKey, "crop": border.Crop})
+	return border, nil
 }

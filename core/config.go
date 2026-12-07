@@ -74,7 +74,10 @@ type Config struct {
 	// SceneAnalysis analyses scenes for new encodes; SceneBackfill also
 	// analyses previously encoded content, at most SceneBackfillMaxPerRun
 	// contents per run. See docs/INTEGRATION.md §7.
-	SceneAnalysis           bool
+	SceneAnalysis bool
+	// ImageBorderDetection makes the imagehasher measure solid borders and
+	// record them in image mappings, measuring already-hashed images too.
+	ImageBorderDetection    bool
 	SceneThreshold          float64
 	SceneThumbnailThreshold float64
 	SceneBackfill           bool
@@ -208,6 +211,7 @@ func LoadConfig(platform Platform) (*Config, error) {
 		MaxConcurrency:          int(maxConc),
 		ReencodeBelowVersion:    reencodeBelow,
 		SceneAnalysis:           os.Getenv("SCENE_ANALYSIS") == "true",
+		ImageBorderDetection:    os.Getenv("IMAGE_BORDER_DETECTION") == "true",
 		SceneThreshold:          sceneThreshold,
 		SceneThumbnailThreshold: sceneThumbnailThreshold,
 		SceneBackfill:           os.Getenv("SCENE_BACKFILL") == "true",

@@ -430,6 +430,40 @@ bucket and it writes `image-mappings/<source-key>.json` with a `pdqHash` field
 for near-duplicate detection. It computes hashes only — every duplicate decision
 stays in your app. See the [repository README](../README.md#workers).
 
+### Optional: solid borders (`border`)
+
+With `IMAGE_BORDER_DETECTION=true`, the worker also measures a flat-colour
+border around the picture (a screen capture of a letterboxed video, a photo
+matted in white, a picture pasted onto a canvas) and records it in the mapping:
+
+```json
+"border": {
+  "detectorVersion": 1,
+  "width": 1920,
+  "height": 1080,
+  "crop": { "x": 0, "y": 138, "width": 1920, "height": 804 }
+}
+```
+
+- `width`×`height` is the image **upright**, with its EXIF orientation applied,
+  as a browser shows it. `crop` is the picture inside the border in those
+  pixels, or `null` when there is no border worth removing.
+- The worker never changes an image. To crop, show the image inside a box with
+  the crop's aspect ratio and offset it by `x`,`y` (scaled from
+  `width`×`height` to the size you draw it at), or crop when you make a
+  thumbnail. Keep the original for downloads.
+- **Absent** means the image was not measured (detection off, or hashed before
+  it was turned on and not yet reached). `error` (with `crop: null`) means it
+  could not be decoded for measuring; its hash is unaffected.
+- Detection is conservative. A border must be one flat colour, on two opposite
+  sides (top and bottom, or left and right) in the same colour, and must end
+  at a sharp edge. So a sky, a wall or a subject on a plain backdrop is left
+  alone, and one-sided margins are not removed.
+- Turning it on also measures images hashed earlier, as the sweep meets them:
+  each is downloaded once more and its mapping rewritten with `border` added;
+  `pdqHash` and `hashedAt` are kept. Mappings are rewritten again only when the
+  source changes or `detectorVersion` is raised.
+
 ## 7. Scene analysis and frame extraction
 
 > **Status: implemented in the Go workers.** Scene analysis runs in
