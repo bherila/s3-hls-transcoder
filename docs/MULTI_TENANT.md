@@ -143,7 +143,7 @@ ffmpeg processes still consume resources independently.
   locks all remain inside that bucket. There is no cross-tenant deduplication.
 - No output bucket may share endpoint + bucket name with any source bucket.
   Disjoint configured prefixes do not make this safe: actual output paths are
-  bucket-global, and startup rejects this configuration in both Go and TypeScript.
+  bucket-global, and startup rejects this configuration.
 - Each pair holds its existing `.transcoder.lock` while its scan is suspended
   between turns. A busy lock, lock error or scan error skips only that pair.
 - Cleanup runs for a pair after its resumed source scan reaches EOF. It performs

@@ -29,7 +29,7 @@ Useful as a separate `gc` command. Default: dry-run that emits a report to `gc-c
 
 ## Per-job retry / resume
 
-A 14-min Lambda transcode that fails at minute 13 currently restarts from scratch on the next run. Resumability:
+A 14-minute transcode that fails at minute 13 currently restarts from scratch on the next run. Resumability:
 
 - Checkpoint per ladder rung (a finished rung doesn't need re-encoding).
 - Persist progress to the per-video lease file.
@@ -38,7 +38,7 @@ A 14-min Lambda transcode that fails at minute 13 currently restarts from scratc
 
 v1 assumes the destination bucket is publicly readable (or readable to whoever has the URL). For private content:
 
-- Pre-signed URLs from Lambda/Worker on demand.
+- Pre-signed URLs issued on demand.
 - Token-based auth at a CDN edge.
 
 ## Web UI

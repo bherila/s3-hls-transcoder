@@ -2,38 +2,29 @@
 
 ## Goal
 
-Self-hosted video transcoder. Scans an S3-compatible source bucket on a cron schedule and produces HLS streaming output in a destination bucket. Runs on AWS Lambda, Cloudflare Containers, or any local/VPS host (AWS Lightsail recommended). Avoids per-minute pricing of hosted services like Cloudflare Stream or AWS MediaConvert.
+Self-hosted video transcoder. Scans an S3-compatible source bucket and produces HLS streaming output in a destination bucket. Runs as a container or plain binary on any host, as a cron one-shot, a poll loop, or woken by Redis or HTTP. Avoids per-minute pricing of hosted services like Cloudflare Stream or AWS MediaConvert.
 
 ## Architecture
 
-Shared TypeScript library + three thin platform entrypoints. All entrypoints run the same transcoding pipeline; they differ only in trigger mechanism, environment, runtime cap, and how ffmpeg is provided.
+A Go library (`core/`) plus three thin worker entrypoints (`cmd/transcoder`, `cmd/framegrabber`, `cmd/imagehasher`). A TypeScript implementation for AWS Lambda and Cloudflare Containers existed until 2026-12-07 and was removed because only the Go workers ran in production.
 
 ```
 .
-├── lib/                # Shared transcoding logic — all the real work
-├── aws/                # AWS Lambda entrypoint (container image)
-├── cloudflare/         # Cloudflare Containers entrypoint
-├── local/              # Local / VPS / Lightsail cron entrypoint
-├── package.json        # Workspace root, convenience scripts
-├── pnpm-workspace.yaml
-├── PLAN.md
-├── FUTURE.md
-└── README.md
+├── core/               # All the real work: config, locks, scan, mappings, ffmpeg and image pipelines
+├── cmd/                # Worker entrypoints
+├── Dockerfile          # transcoder + framegrabber image
+├── Dockerfile.imagehasher
+├── PLAN.md  SPEC.md  TESTING.md  FUTURE.md  README.md
+└── docs/
 ```
-
-Entrypoints depend on `lib` via `workspace:*` (pnpm-resolved local link; everything is version-locked to the commit).
 
 ## Tech choices
 
-- **Node.js + TypeScript** — universal across all three platforms.
-- **pnpm workspaces** for monorepo management.
-- **Native ffmpeg binary** (not ffmpeg.wasm — see Decision log).
-  - Lambda: container image with ffmpeg apt-installed.
-  - CF Containers: same Dockerfile pattern.
-  - Local: relies on system ffmpeg on PATH.
-- **AWS SDK v3 (`@aws-sdk/client-s3`)** — works uniformly against R2, S3, MinIO, etc.
+- **Go 1.24+**, one static binary per worker.
+- **Native ffmpeg binary** (not ffmpeg.wasm — see Decision log), spawned directly; ImageMagick and the PDQ hasher for images.
+- **AWS SDK for Go v2** — works uniformly against R2, S3, MinIO, etc.
 - **HLS with fMP4/CMAF segments** — universal device support; DASH-compatible later if needed.
-- **Vitest** for tests.
+- Standard `testing` package for tests.
 
 ## Default ABR ladder
 
@@ -66,7 +57,7 @@ older encoder is no longer a cache hit. The source is probed in place through a 
 already right and the mapping and metadata are just restamped. Otherwise it is re-encoded over
 the same `by-id/<contentId>/` tree. Content another key already re-encoded is restamped too, so
 each output is checked once. Unset the variable once a full sweep reports no re-encodes.
-Go worker only; the TypeScript `lib` pipeline has the short-edge ladder but not this switch.
+
 
 ## Bucket layout
 
@@ -177,7 +168,7 @@ Lock contents:
 ```json
 {
   "workerId": "<uuid>",
-  "platform": "aws-lambda" | "cloudflare-container" | "local",
+  "platform": "local",
   "hostname": "...",
   "startedAt": "2026-04-25T10:00:00Z",
   "expectedEndBy": "2026-04-25T10:15:00Z",
@@ -189,7 +180,7 @@ Three time values, distinct on purpose:
 
 | Value                 | Default              | Purpose                                                                          |
 | --------------------- | -------------------- | -------------------------------------------------------------------------------- |
-| `MAX_RUNTIME_SECONDS` | platform-specific    | Hard ceiling on this invocation. Lambda: 900. CF/local: 3600.                    |
+| `MAX_RUNTIME_SECONDS` | 3600                 | Hard ceiling on this invocation. Default 3600.                    |
 | Self-imposed budget   | `MAX_RUNTIME × 0.75` | Checked before each video. If exceeded, finish in-flight, release lock, exit.    |
 | Lock TTL              | `MAX_RUNTIME × 1.5`  | Stale-lock cutoff for crash recovery. Future runs respect lock until TTL passes. |
 
@@ -211,15 +202,9 @@ Object key: `by-id/<id>/.processing`. Same conditional-PUT pattern.
 
 Redundant under the v1 single-runner global lock, but kept because it lets us safely raise `MAX_CONCURRENCY` later without changing data structures.
 
-## Platform runtime limits
+## Runtime limit
 
-| Platform                  | Max runtime per invocation                                                                                        | Lock design impact                             |
-| ------------------------- | ----------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| **AWS Lambda**            | 900s (15 min) hard cap.                                                                                           | `MAX_RUNTIME=900`, budget 675s, lock TTL 1350s |
-| **Cloudflare Containers** | No documented hard cap. 15-min `SIGTERM`→`SIGKILL` grace on shutdown. Configurable idle timeout via `sleepAfter`. | `MAX_RUNTIME=3600` default (configurable)      |
-| **Local / Lightsail**     | None (we control it).                                                                                             | `MAX_RUNTIME=3600` default (configurable)      |
-
-Sources: [AWS Lambda quotas](https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html), [Cloudflare Containers limits](https://developers.cloudflare.com/containers/platform-details/limits/).
+`MAX_RUNTIME_SECONDS` defaults to 3600 and is configurable: budget = 0.75 × max, lock TTL = 1.5 × max. Under a supervisor that restarts the daemon, the runtime cap only bounds a single pass.
 
 ## Configuration (env vars)
 
@@ -233,7 +218,7 @@ The Go workers schedule one source per pair per round with one active pipeline
 across all pairs. Durable tenant rotation and per-destination source checkpoints
 retain progress across daemon sweeps and fresh cron processes. See
 [multi-tenant operation](./docs/MULTI_TENANT.md) for isolation, shared deadlines
-and migration from separate containers. TypeScript workers remain sequential.
+and migration from separate containers.
 
 Each pair JSON object:
 
@@ -307,7 +292,7 @@ Each pair JSON object:
 
 † Required when neither `BUCKETS_CONFIG_FILE` nor `BUCKETS_CONFIG` is set.
 
-`.env.sample` (in `local/`) documents the full set with examples.
+`.env.sample` (repository root) documents the full set with examples.
 
 ## Trigger modes
 
@@ -315,7 +300,7 @@ The Go workers (`cmd/transcoder`, `cmd/imagehasher`, `cmd/framegrabber`) share o
 
 | Mode         | Selected by                           | Behavior                                                                       |
 | ------------ | ------------------------------------- | ------------------------------------------------------------------------------ |
-| **one-shot** | neither wake source, no poll interval | Run a single pass and exit. This is the cron / Lambda / CF-container shape.    |
+| **one-shot** | neither wake source, no poll interval | Run a single pass and exit. This is the cron shape.    |
 | **poll**     | `POLL_FALLBACK_SECONDS`               | Run a pass, sleep, repeat.                                                     |
 | **wake**     | `REDIS_URL` and/or `WAKE_HTTP_ADDR`   | Run a pass, then wait for a request or the `POLL_FALLBACK_SECONDS` safety net. |
 
@@ -326,39 +311,9 @@ Two wake sources, usable together:
 - **Redis** (`REDIS_URL`): the worker `BLPOP`s `TRANSCODE_QUEUE`. Suited to an app that already has Redis and can `LPUSH` after an upload.
 - **HTTP** (`WAKE_HTTP_ADDR`, or `IMAGEHASHER_WAKE_HTTP_ADDR` for `cmd/imagehasher` — the two workers need distinct addresses and read distinct variables, so one shared env file cannot make them collide on a port): the worker serves `POST /wake` (202) and `GET /healthz` (200). This is the generic bucket-event path — an S3 notification through SNS/Lambda, an R2 notification through a Queue consumer Worker, or any webhook — because it needs no client for that event source. Request bodies are ignored. Set `WAKE_HTTP_TOKEN` to require it as `Authorization: Bearer <token>` or `X-Wake-Token`; without a token, anyone who can reach the address can trigger a pass, so bind it to a private interface or put it behind a proxy.
 
-## Per-entrypoint specifics
-
-### `local/`
-
-- `pnpm start` runs one transcoding pass and exits.
-- Cron entry example: `*/15 * * * * cd /opt/transcoder/local && pnpm start >> /var/log/transcoder.log 2>&1`
-- ffmpeg via system PATH; startup checks `which ffmpeg`.
-- Suitable for AWS Lightsail, Hetzner, DigitalOcean, raw VPS, or even a Mac running launchd/cron.
-- See [`local/README.md`](./local/README.md) for AWS Lightsail instance-tier recommendations.
-
-### `aws/`
-
-- AWS Lambda container image (10 GB image limit; ample for ffmpeg).
-- Triggered by EventBridge cron rule.
-- Streams source from S3 (avoids `/tmp` limits even though it's 10 GB).
-- Recommended memory: 3008–10240 MB (more memory ≈ proportionally more vCPU on Lambda).
-- Timeout: 900s.
-- Dockerfile: `aws/Dockerfile`.
-
-### `cloudflare/`
-
-- Cloudflare Container with real ffmpeg binary.
-- Triggered via Worker Cron Trigger that wakes the container's Durable Object.
-- R2 bindings if available; falls back to S3-API client for portability.
-- Dockerfile: `cloudflare/Dockerfile`.
-- The cron Worker stays well under the Worker CPU limit by simply waking the container and exiting; the container does the work.
-
 ## Testing
 
-- **Unit tests** in `lib/src/` — hash flow, fingerprint math + serialization, mapping I/O, config parsing + overlap validation, lock acquisition + stale takeover + release, scanner, uploader. All run via `pnpm test` with no real S3 or ffmpeg required (S3 paths use `aws-sdk-client-mock`).
-- **Integration tests** in `integration/` — end-to-end `runOnce()` against a live MinIO container via Testcontainers. Gated on `INTEGRATION=1`; requires Docker and ffmpeg on PATH. Run with `INTEGRATION=1 pnpm --filter @s3-hls-transcoder/integration test`.
-- See [TESTING.md](./TESTING.md) for mocking strategy, test naming conventions, and CI notes.
-- Root `package.json` script `test` runs all package unit tests via `pnpm -r test`. Integration tests are intentionally excluded from this command.
+Go unit tests in `core/`, run with `go test ./... -race`; see [TESTING.md](./TESTING.md) for required binaries and CI.
 
 ## Out of scope (see [FUTURE.md](./FUTURE.md))
 
@@ -372,8 +327,7 @@ Two wake sources, usable together:
 
 ## Decision log
 
-- **Native ffmpeg over ffmpeg.wasm.** Wasm builds exceed CF Worker 10 MB bundle limit even when minimized; single-threaded performance is unacceptable; 128 MB memory cap is unworkable for ABR transcoding. → CF Containers used instead of CF Workers.
-- **Cloudflare Containers over a Worker-as-dispatcher pattern.** Unifies the pipeline across all three platforms (every entrypoint actually transcodes) at the cost of taking a dependency on a real container product.
+- **Native ffmpeg over ffmpeg.wasm.** Wasm builds exceed CF Worker 10 MB bundle limit even when minimized; single-threaded performance is unacceptable; 128 MB memory cap is unworkable for ABR transcoding.
 - **HLS-only with CMAF segments in v1.** Universal support via Safari native + hls.js fallback. CMAF segments are DASH-compatible if dual-protocol becomes needed later.
 - **H.264 + AAC only in v1.** HEVC/AV1 storage savings don't justify the encoding-CPU cost when egress is free on R2. FUTURE.md tracks for reconsideration.
 - **Byte-hash + MPEG-7 video signature dedup in v1.** ETag is unreliable across multipart upload tools. Audio fingerprinting (Chromaprint) ruled out because many sources are silent.

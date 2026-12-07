@@ -109,7 +109,7 @@ Strict sequence. Steps numbered for cross-reference; side effects called out exp
 
 1. **Load + validate config.** Refuses to start on missing required vars or on source/destination overlap (§1.2).
 
-2. **For each bucket pair** (TypeScript: sequentially; Go: one source per pair per round with one active source pipeline globally). Go daemon runners retain the next tenant between sweeps; bucket locks remain held across turns. See [multi-tenant operation](./docs/MULTI_TENANT.md):
+2. **For each bucket pair** (one source per pair per round with one active source pipeline globally). Go daemon runners retain the next tenant between sweeps; bucket locks remain held across turns. See [multi-tenant operation](./docs/MULTI_TENANT.md):
    1. **Acquire global lock** at `<dest>/.transcoder.lock` via conditional PUT (`If-None-Match: *`).
       - Success → proceed.
       - Held by live worker (within `lockTtlSeconds`) → skip this pair cleanly.
@@ -141,7 +141,7 @@ Strict sequence. Steps numbered for cross-reference; side effects called out exp
 
 ### 4.1 Budget exit
 
-The budget is shared across all pairs. The TypeScript worker checks it before each iteration of step 2.2. The Go worker additionally applies a context deadline to in-flight S3 work and subprocesses, releases locks and persists progress with a separate ten-second bounded context, and does not tombstone interrupted sources. Durable tenant rotation starts the next daemon sweep or fresh cron process with the pair following the last turn. Per-destination source checkpoints resume using ordered `ListObjectsV2`/`StartAfter`: budget interruption advances past the attempted source until EOF wraps, while parent cancellation retries the interrupted source. Cleanup always performs its own full-prefix scan. See [multi-tenant operation](./docs/MULTI_TENANT.md) for cursor identity, storage and compatibility.
+The budget is shared across all pairs. The Go worker additionally applies a context deadline to in-flight S3 work and subprocesses, releases locks and persists progress with a separate ten-second bounded context, and does not tombstone interrupted sources. Durable tenant rotation starts the next daemon sweep or fresh cron process with the pair following the last turn. Per-destination source checkpoints resume using ordered `ListObjectsV2`/`StartAfter`: budget interruption advances past the attempted source until EOF wraps, while parent cancellation retries the interrupted source. Cleanup always performs its own full-prefix scan. See [multi-tenant operation](./docs/MULTI_TENANT.md) for cursor identity, storage and compatibility.
 
 ### 4.2 Failure handling
 
@@ -259,11 +259,11 @@ Go worker only. `AUTO_CROP` is `off` (default), `detect` or `on`; a pair's `auto
 
 Three values, all derived from `MAX_RUNTIME_SECONDS`:
 
-| Value                 | Formula                             | Default (Lambda / CF / local) | Purpose                                               |
+| Value                 | Formula                             | Default | Purpose                                               |
 | --------------------- | ----------------------------------- | ----------------------------- | ----------------------------------------------------- |
-| `MAX_RUNTIME_SECONDS` | platform-specific                   | 900 / 3600 / 3600             | Hard ceiling on a single invocation.                  |
-| Self-imposed budget   | `MAX_RUNTIME × BUDGET_MULTIPLIER`   | 675 / 2700 / 2700 (×0.75)     | Soft cutoff that ends the per-video loop cleanly.     |
-| Lock TTL              | `MAX_RUNTIME × LOCK_TTL_MULTIPLIER` | 1350 / 5400 / 5400 (×1.5)     | Stale-lock cutoff for crash recovery by the next run. |
+| `MAX_RUNTIME_SECONDS` | fixed default                       | 3600                          | Hard ceiling on a single invocation.                  |
+| Self-imposed budget   | `MAX_RUNTIME × BUDGET_MULTIPLIER`   | 2700 (×0.75)                  | Soft cutoff that ends the per-video loop cleanly.     |
+| Lock TTL              | `MAX_RUNTIME × LOCK_TTL_MULTIPLIER` | 5400 (×1.5)                   | Stale-lock cutoff for crash recovery by the next run. |
 
 Budget < runtime < lock-TTL is invariant. Setting multipliers that violate this ordering will cause the lock to be re-claimed before a healthy worker has finished.
 

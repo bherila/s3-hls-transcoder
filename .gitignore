@@ -1,14 +1,11 @@
 # Dependencies
-node_modules/
 
 # Build outputs
 dist/
 build/
-*.tsbuildinfo
 
 # Test
 coverage/
-.vitest/
 
 # Environment files (.env.sample is committed; .env is not)
 .env
@@ -28,9 +25,7 @@ coverage/
 
 # Logs
 *.log
-npm-debug.log*
-pnpm-debug.log*
-yarn-debug.log*
+pyarn-debug.log*
 yarn-error.log*
 
 # Scratch / tmp
