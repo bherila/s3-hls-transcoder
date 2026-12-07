@@ -150,6 +150,16 @@ func TestReadPPM(t *testing.T) {
 	if err != nil || img.w != 2 || img.h != 1 || img.at(1, 0) != [3]byte{4, 5, 6} {
 		t.Fatalf("readPPM = %+v, %v", img, err)
 	}
+	// Comments anywhere in the header, including one ending a token.
+	img, err = readPPM(bytes.NewReader(append([]byte("P6\n# made by a camera\n2# width\n 1\n#\n255\n"), 1, 2, 3, 35, 10, 6)))
+	if err != nil || img.w != 2 || img.h != 1 || img.at(1, 0) != [3]byte{35, 10, 6} {
+		t.Fatalf("commented readPPM = %+v, %v", img, err)
+	}
+	for _, bad := range []string{"P3\n1 1\n255\n0 0 0", "P6\n1 1\n65535\n\x00\x00\x00", "P6\nx 1\n255\n\x00\x00\x00", "P6\n1 1\n# no end"} {
+		if _, err := readPPM(strings.NewReader(bad)); err == nil {
+			t.Errorf("readPPM(%q) accepted", bad)
+		}
+	}
 	if _, err := readPPM(strings.NewReader("P3\n1 1\n255\n0 0 0")); err == nil {
 		t.Error("ASCII PPM accepted")
 	}
@@ -215,6 +225,14 @@ func TestDetectImageBorderWithImageMagick(t *testing.T) {
 		"-alpha", "set", "-region", "320x240+40+30", "-alpha", "opaque", "+region",
 		"-fill", "none", "-draw", "rectangle 0,0 399,29", "-draw", "rectangle 0,270 399,299",
 		"-draw", "rectangle 0,0 39,299", "-draw", "rectangle 360,0 399,299")
+	// Comments (as cameras and editors write) would otherwise be copied into
+	// the analysis PPM's header.
+	commentedJPEG := filepath.Join(dir, "commented.jpg")
+	writeImage(t, testCanvas(640, 360, black).drawNoise(CropBox{0, 44, 640, 272}, 18), commentedJPEG,
+		"-quality", "90", "-set", "comment", "Captured with an example app")
+	commentedPNG := filepath.Join(dir, "commented.png")
+	writeImage(t, testCanvas(500, 400, white).drawNoise(CropBox{30, 25, 440, 350}, 19), commentedPNG,
+		"-set", "comment", "# a comment\nover two lines")
 
 	cases := []struct {
 		name, path string
@@ -231,6 +249,8 @@ func TestDetectImageBorderWithImageMagick(t *testing.T) {
 		{"EXIF-rotated: crop is upright", rotated, 640, 360, &CropBox{0, 44, 640, 272}, 0},
 		{"large image", large, 4096, 2304, &CropBox{0, 288, 4096, 1728}, 4},
 		{"transparent frame", transparent, 400, 300, &CropBox{40, 30, 320, 240}, 0},
+		{"commented JPEG", commentedJPEG, 640, 360, &CropBox{0, 44, 640, 272}, 0},
+		{"commented PNG", commentedPNG, 500, 400, &CropBox{30, 25, 440, 350}, 0},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

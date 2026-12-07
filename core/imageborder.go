@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -115,6 +116,9 @@ func DetectImageBorder(ctx context.Context, input, workDir string) (*ImageBorder
 	resize := fmt.Sprintf("%dx%d>", imageBorderAnalysisEdge, imageBorderAnalysisEdge)
 	cmd := exec.CommandContext(ctx, findImageMagick(), input+"[0]",
 		"-auto-orient",
+		// After -auto-orient, which needs the EXIF orientation: keeps
+		// comments and other metadata out of the PPM header.
+		"-strip",
 		"-format", "%w %h", "-write", "info:"+sizePath,
 		"-resize", resize,
 		"-background", "white", "-alpha", "remove", "-alpha", "off",
@@ -143,25 +147,63 @@ func DetectImageBorder(ctx context.Context, input, workDir string) (*ImageBorder
 	}, nil
 }
 
-// readPPM parses a binary (P6) 8-bit PPM.
+// readPPM parses a binary (P6) 8-bit PPM. Header comments (`#` to the end
+// of the line) are skipped, as netpbm allows.
 func readPPM(r io.Reader) (*rgbImage, error) {
 	br := bufio.NewReader(r)
-	var magic string
-	var w, h, maxVal int
-	if _, err := fmt.Fscan(br, &magic, &w, &h, &maxVal); err != nil {
-		return nil, fmt.Errorf("reading PPM header: %w", err)
+	var fields [4]string
+	for i := range fields {
+		tok, err := ppmHeaderToken(br)
+		if err != nil {
+			return nil, fmt.Errorf("reading PPM header: %w", err)
+		}
+		fields[i] = tok
 	}
-	if magic != "P6" || maxVal != 255 || w <= 0 || h <= 0 {
-		return nil, fmt.Errorf("unsupported PPM %s %dx%d max %d", magic, w, h, maxVal)
+	w, errW := strconv.Atoi(fields[1])
+	h, errH := strconv.Atoi(fields[2])
+	maxVal, errM := strconv.Atoi(fields[3])
+	if fields[0] != "P6" || errW != nil || errH != nil || errM != nil || maxVal != 255 || w <= 0 || h <= 0 {
+		return nil, fmt.Errorf("unsupported PPM header %q", strings.Join(fields[:], " "))
 	}
-	if _, err := br.ReadByte(); err != nil { // the single whitespace before the pixels
-		return nil, err
-	}
+	// ppmHeaderToken consumed the single whitespace byte after maxval.
 	pix := make([]byte, w*h*3)
 	if _, err := io.ReadFull(br, pix); err != nil {
 		return nil, fmt.Errorf("reading PPM pixels: %w", err)
 	}
 	return &rgbImage{w: w, h: h, pix: pix}, nil
+}
+
+// ppmHeaderToken reads one whitespace-separated header token, skipping
+// comments, and consumes the single whitespace byte that ends it.
+func ppmHeaderToken(br *bufio.Reader) (string, error) {
+	var tok []byte
+	for {
+		c, err := br.ReadByte()
+		if err != nil {
+			if err == io.EOF && len(tok) > 0 {
+				return string(tok), nil
+			}
+			return "", err
+		}
+		switch {
+		case c == '#':
+			if _, err := br.ReadString('\n'); err != nil {
+				return "", err
+			}
+			if len(tok) > 0 {
+				return string(tok), nil
+			}
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f':
+			if len(tok) > 0 {
+				return string(tok), nil
+			}
+		default:
+			if len(tok) >= 16 {
+				return "", fmt.Errorf("header token too long")
+			}
+			tok = append(tok, c)
+		}
+	}
 }
 
 // borderLine reads one line of the image: row (horizontal) or column
