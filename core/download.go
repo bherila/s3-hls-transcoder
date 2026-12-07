@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -16,6 +17,8 @@ import (
 type DownloadResult struct {
 	SHA256 string
 	Bytes  int64
+	// ETag is the downloaded version's ETag, without quotes.
+	ETag string
 }
 
 // DownloadAndHash streams an S3 object to localPath while computing its SHA-256,
@@ -38,5 +41,5 @@ func DownloadAndHash(ctx context.Context, client *s3.Client, bucket, key, localP
 	if err != nil {
 		return DownloadResult{}, fmt.Errorf("streaming s3://%s/%s: %w", bucket, key, err)
 	}
-	return DownloadResult{SHA256: hex.EncodeToString(h.Sum(nil)), Bytes: n}, nil
+	return DownloadResult{SHA256: hex.EncodeToString(h.Sum(nil)), Bytes: n, ETag: strings.Trim(aws.ToString(out.ETag), `"`)}, nil
 }

@@ -71,14 +71,17 @@ jobs:
       - run: go build ./...
 
       # core/ffmpeg_test.go transcodes real sources (one and several
-      # renditions). REQUIRE_FFMPEG makes a missing binary fail the job
-      # instead of silently skipping the test.
-      - name: Install ffmpeg
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      # renditions), and core/imageborder_test.go decodes real images with
+      # ImageMagick, as the imagehasher image does. REQUIRE_FFMPEG and
+      # REQUIRE_IMAGEMAGICK make a missing binary fail the job instead of
+      # silently skipping the tests.
+      - name: Install ffmpeg and ImageMagick
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg imagemagick
 
       - run: go test ./... -race
         env:
           REQUIRE_FFMPEG: "1"
+          REQUIRE_IMAGEMAGICK: "1"
 
   node:
     needs: changes

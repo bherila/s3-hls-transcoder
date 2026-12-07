@@ -1,0 +1,369 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"math/rand"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+// requireImageMagick skips without ImageMagick, unless REQUIRE_IMAGEMAGICK=1
+// (CI), where a missing binary must fail rather than skip.
+func requireImageMagick(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath(findImageMagick()); err != nil {
+		if os.Getenv("REQUIRE_IMAGEMAGICK") == "1" {
+			t.Fatalf("ImageMagick required but not found: %v", err)
+		}
+		t.Skip("ImageMagick not found; set REQUIRE_IMAGEMAGICK=1 to make this fatal")
+	}
+}
+
+// testCanvas is a w×h image filled with color, onto which pictures of random
+// noise (which is never flat) are drawn.
+func testCanvas(w, h int, color [3]byte) *rgbImage {
+	m := &rgbImage{w: w, h: h, pix: make([]byte, w*h*3)}
+	for i := 0; i < w*h; i++ {
+		copy(m.pix[i*3:], color[:])
+	}
+	return m
+}
+
+func (m *rgbImage) set(x, y int, c [3]byte) { copy(m.pix[(y*m.w+x)*3:], c[:]) }
+
+func (m *rgbImage) drawNoise(box CropBox, seed int64) *rgbImage {
+	r := rand.New(rand.NewSource(seed))
+	for y := box.Y; y < box.Y+box.Height; y++ {
+		for x := box.X; x < box.X+box.Width; x++ {
+			m.set(x, y, [3]byte{byte(r.Intn(256)), byte(r.Intn(256)), byte(r.Intn(256))})
+		}
+	}
+	return m
+}
+
+func (m *rgbImage) fill(box CropBox, c [3]byte) *rgbImage {
+	for y := box.Y; y < box.Y+box.Height; y++ {
+		for x := box.X; x < box.X+box.Width; x++ {
+			m.set(x, y, c)
+		}
+	}
+	return m
+}
+
+// jitter adds ±amp noise to every pixel, as JPEG leaves in flat areas.
+func (m *rgbImage) jitter(amp int, seed int64) *rgbImage {
+	r := rand.New(rand.NewSource(seed))
+	for i, v := range m.pix {
+		n := int(v) + r.Intn(2*amp+1) - amp
+		m.pix[i] = byte(min(255, max(0, n)))
+	}
+	return m
+}
+
+var (
+	black = [3]byte{0, 0, 0}
+	white = [3]byte{255, 255, 255}
+	sky   = [3]byte{120, 170, 230}
+)
+
+func TestDecideImageBorder(t *testing.T) {
+	gradientTop := testCanvas(400, 300, black).drawNoise(CropBox{0, 0, 400, 300}, 9)
+	for y := 0; y < 60; y++ { // a sky brightening a little every line
+		gradientTop.fill(CropBox{0, y, 400, 1}, [3]byte{100, 150, byte(170 + y)})
+	}
+	gradientBoth := testCanvas(400, 300, black).drawNoise(CropBox{0, 0, 400, 300}, 9)
+	for y := 0; y < 60; y++ {
+		gradientBoth.fill(CropBox{0, y, 400, 1}, [3]byte{100, 150, byte(170 + y)})
+		gradientBoth.fill(CropBox{0, 299 - y, 400, 1}, [3]byte{100, 150, byte(170 + y)})
+	}
+
+	cases := []struct {
+		name string
+		img  *rgbImage
+		want *CropBox
+	}{
+		{"letterbox", testCanvas(640, 360, black).drawNoise(CropBox{0, 44, 640, 272}, 1), &CropBox{0, 44, 640, 272}},
+		{"pillarbox", testCanvas(640, 360, black).drawNoise(CropBox{80, 0, 480, 360}, 2), &CropBox{80, 0, 480, 360}},
+		{"white mat on all sides", testCanvas(500, 400, white).drawNoise(CropBox{30, 25, 440, 350}, 3), &CropBox{30, 25, 440, 350}},
+		{"coloured frame", testCanvas(500, 400, sky).drawNoise(CropBox{20, 20, 460, 360}, 4), &CropBox{20, 20, 460, 360}},
+		{"uneven letterbox", testCanvas(640, 360, black).drawNoise(CropBox{0, 30, 640, 300}, 5), &CropBox{0, 30, 640, 300}},
+		{"windowbox: pillar inside a letterbox", testCanvas(640, 360, black).fill(CropBox{0, 40, 640, 280}, white).drawNoise(CropBox{100, 40, 440, 280}, 6), &CropBox{100, 40, 440, 280}},
+		{"letterbox around a narrow pillarboxed picture", testCanvas(1200, 668, black).fill(CropBox{360, 14, 480, 640}, white).drawNoise(CropBox{460, 114, 280, 440}, 18), &CropBox{360, 14, 480, 640}},
+		{"JPEG-like noise in the bars", testCanvas(640, 360, black).drawNoise(CropBox{0, 44, 640, 272}, 7).jitter(4, 7), &CropBox{0, 44, 640, 272}},
+		{"no border", testCanvas(640, 360, black).drawNoise(CropBox{0, 0, 640, 360}, 8), nil},
+		{"one flat side (a sky) is not a border", testCanvas(400, 300, sky).drawNoise(CropBox{0, 60, 400, 240}, 10), nil},
+		{"a gradient is not flat", gradientTop, nil},
+		{"gradient top and bottom", gradientBoth, nil},
+		{"pair of different colours", testCanvas(640, 360, black).fill(CropBox{0, 316, 640, 44}, white).drawNoise(CropBox{0, 44, 640, 272}, 11), nil},
+		{"subject on a plain background", testCanvas(600, 600, white).drawNoise(CropBox{250, 150, 100, 300}, 12), nil},
+		{"hairline frame is left alone", testCanvas(600, 400, white).drawNoise(CropBox{2, 2, 596, 396}, 13), nil},
+		{"too little picture left", testCanvas(600, 400, black).drawNoise(CropBox{0, 180, 600, 40}, 14), nil},
+		{"blank image", testCanvas(300, 200, white), nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := decideImageBorder(c.img); !reflect.DeepEqual(got, c.want) {
+				t.Fatalf("decideImageBorder = %+v, want %+v", got, c.want)
+			}
+		})
+	}
+}
+
+// cropNear reports whether got contains want and stops at most slack pixels
+// short of each of its edges.
+func cropNear(got, want *CropBox, slack int) bool {
+	if got == nil || want == nil {
+		return got == want
+	}
+	gotRight, gotBottom := got.X+got.Width, got.Y+got.Height
+	wantRight, wantBottom := want.X+want.Width, want.Y+want.Height
+	return got.X <= want.X && want.X-got.X <= slack && got.Y <= want.Y && want.Y-got.Y <= slack &&
+		gotRight >= wantRight && gotRight-wantRight <= slack && gotBottom >= wantBottom && gotBottom-wantBottom <= slack
+}
+
+func TestScaleBorderCrop(t *testing.T) {
+	// Found on a 2048x1152 analysis copy of a 4096x2304 image.
+	got := scaleBorderCrop(&CropBox{0, 141, 2048, 870}, 2048, 1152, 4096, 2304)
+	if want := (&CropBox{0, 282, 4096, 1740}); !reflect.DeepEqual(got, want) {
+		t.Errorf("scaled = %+v, want %+v", got, want)
+	}
+	// Rounds toward keeping more: 3 analysis px at 1.5x is 4.5, kept as 4.
+	got = scaleBorderCrop(&CropBox{3, 0, 194, 100}, 200, 100, 300, 150)
+	if want := (&CropBox{4, 0, 292, 150}); !reflect.DeepEqual(got, want) {
+		t.Errorf("scaled = %+v, want %+v", got, want)
+	}
+	if scaleBorderCrop(nil, 10, 10, 10, 10) != nil {
+		t.Error("nil crop must stay nil")
+	}
+}
+
+func TestReadPPM(t *testing.T) {
+	img, err := readPPM(bytes.NewReader(append([]byte("P6\n2 1\n255\n"), 1, 2, 3, 4, 5, 6)))
+	if err != nil || img.w != 2 || img.h != 1 || img.at(1, 0) != [3]byte{4, 5, 6} {
+		t.Fatalf("readPPM = %+v, %v", img, err)
+	}
+	if _, err := readPPM(strings.NewReader("P3\n1 1\n255\n0 0 0")); err == nil {
+		t.Error("ASCII PPM accepted")
+	}
+	if _, err := readPPM(strings.NewReader("P6\n2 2\n255\n\x00")); err == nil {
+		t.Error("short PPM accepted")
+	}
+}
+
+// writeImage encodes img to path with ImageMagick (format from the extension).
+func writeImage(t *testing.T, img *rgbImage, path string, extra ...string) {
+	t.Helper()
+	args := append([]string{"-size", fmt.Sprintf("%dx%d", img.w, img.h), "-depth", "8", "rgb:-"}, extra...)
+	cmd := exec.Command(findImageMagick(), append(args, path)...)
+	cmd.Stdin = bytes.NewReader(img.pix)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("writing %s: %v\n%s", path, err, out)
+	}
+}
+
+// withExifOrientation inserts an EXIF block with the given orientation into
+// a JPEG, as phone cameras write for a photo taken sideways.
+func withExifOrientation(t *testing.T, path string, orientation uint16) {
+	t.Helper()
+	jpeg, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tiff bytes.Buffer
+	tiff.WriteString("II*\x00")
+	for _, v := range []any{uint32(8), uint16(1), uint16(0x0112), uint16(3), uint32(1), orientation, uint16(0), uint32(0)} {
+		_ = binary.Write(&tiff, binary.LittleEndian, v)
+	}
+	payload := append([]byte("Exif\x00\x00"), tiff.Bytes()...)
+	app1 := append([]byte{0xff, 0xe1, 0, 0}, payload...)
+	binary.BigEndian.PutUint16(app1[2:], uint16(len(payload)+2))
+	out := append(append(append([]byte{}, jpeg[:2]...), app1...), jpeg[2:]...)
+	if err := os.WriteFile(path, out, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDetectImageBorderWithImageMagick(t *testing.T) {
+	requireImageMagick(t)
+	dir := t.TempDir()
+
+	letterbox := filepath.Join(dir, "letterbox.jpg")
+	writeImage(t, testCanvas(640, 360, black).drawNoise(CropBox{0, 44, 640, 272}, 1), letterbox, "-quality", "85")
+	mat := filepath.Join(dir, "mat.png")
+	writeImage(t, testCanvas(500, 400, white).drawNoise(CropBox{30, 25, 440, 350}, 3), mat)
+	plain := filepath.Join(dir, "plain.jpg")
+	writeImage(t, testCanvas(400, 300, black).drawNoise(CropBox{0, 0, 400, 300}, 8), plain)
+	// Stored 360 wide and 640 tall with its bars at the sides, shown turned a
+	// quarter clockwise (orientation 6): upright it is a letterbox.
+	rotated := filepath.Join(dir, "rotated.jpg")
+	writeImage(t, testCanvas(360, 640, black).drawNoise(CropBox{44, 0, 272, 640}, 15), rotated, "-quality", "90")
+	withExifOrientation(t, rotated, 6)
+	// Larger than the analysis size: measured on a half-size copy.
+	large := filepath.Join(dir, "large.png")
+	writeImage(t, testCanvas(4096, 2304, black).drawNoise(CropBox{0, 288, 4096, 1728}, 16), large)
+	// A transparent frame counts as white.
+	transparent := filepath.Join(dir, "transparent.png")
+	writeImage(t, testCanvas(400, 300, black).drawNoise(CropBox{40, 30, 320, 240}, 17), transparent,
+		"-alpha", "set", "-region", "320x240+40+30", "-alpha", "opaque", "+region",
+		"-fill", "none", "-draw", "rectangle 0,0 399,29", "-draw", "rectangle 0,270 399,299",
+		"-draw", "rectangle 0,0 39,299", "-draw", "rectangle 360,0 399,299")
+
+	cases := []struct {
+		name, path string
+		w, h       int
+		want       *CropBox
+		// slack is how far short of the picture's edge the crop may stop:
+		// rounding back up from the half-size analysis copy keeps up to a
+		// pixel or two of border.
+		slack int
+	}{
+		{"letterboxed screen capture (JPEG)", letterbox, 640, 360, &CropBox{0, 44, 640, 272}, 0},
+		{"white mat (PNG)", mat, 500, 400, &CropBox{30, 25, 440, 350}, 0},
+		{"no border", plain, 400, 300, nil, 0},
+		{"EXIF-rotated: crop is upright", rotated, 640, 360, &CropBox{0, 44, 640, 272}, 0},
+		{"large image", large, 4096, 2304, &CropBox{0, 288, 4096, 1728}, 4},
+		{"transparent frame", transparent, 400, 300, &CropBox{40, 30, 320, 240}, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := DetectImageBorder(context.Background(), c.path, t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Width != c.w || got.Height != c.h || got.DetectorVersion != ImageBorderDetectorVersion {
+				t.Errorf("measured %dx%d v%d, want %dx%d", got.Width, got.Height, got.DetectorVersion, c.w, c.h)
+			}
+			if !cropNear(got.Crop, c.want, c.slack) {
+				t.Errorf("crop = %+v, want %+v (within %d px, never into the picture)", got.Crop, c.want, c.slack)
+			}
+		})
+	}
+
+	if _, err := DetectImageBorder(context.Background(), filepath.Join(dir, "missing.jpg"), t.TempDir()); err == nil {
+		t.Error("an unreadable image must be an error")
+	}
+}
+
+// imageBorderFixture holds one hashed image (mapped without a border) in a
+// fake source and destination bucket.
+func imageBorderFixture(t *testing.T, body []byte, border *ImageBorder) (*cleanupS3Fake, pairArgs, SourceObject, ImageMapping) {
+	t.Helper()
+	fake := &cleanupS3Fake{}
+	client := newCleanupS3Client(t, fake)
+	fake.mu.Lock()
+	fake.objects["src/photos/cap.jpg"] = body
+	fake.mu.Unlock()
+	etag := strings.Trim(etagFor(body), `"`)
+	m := ImageMapping{SourceKey: "photos/cap.jpg", SourceBucket: "src", SourceEtag: etag, SourceSize: int64(len(body)),
+		PDQHash: strings.Repeat("ab", 32), Quality: 90, HashedAt: "2026-01-01T00:00:00Z", HasherVersion: "0.1.0", Border: border}
+	fake.put("dest", ImageMappingKey(m.SourceKey), m)
+	a := pairArgs{
+		pair:   BucketPair{Source: BucketConfig{Bucket: "src"}, Dest: BucketConfig{Bucket: "dest"}},
+		cfg:    &Config{ImageBorderDetection: true, ErrorTombstones: true, TombstoneMaxAttempts: 3, Platform: PlatformLocal},
+		logger: NewLogger(LevelError), sourceClient: client, destClient: client,
+	}
+	return fake, a, SourceObject{Key: m.SourceKey, ETag: etag, Size: int64(len(body)), LastModified: time.Now()}, m
+}
+
+func readImageMappingT(t *testing.T, a pairArgs, key string) *ImageMapping {
+	t.Helper()
+	m, err := ReadImageMapping(context.Background(), a.destClient, "dest", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func TestProcessImageMeasuresHashedImagesKeepingTheirHash(t *testing.T) {
+	requireImageMagick(t)
+	path := filepath.Join(t.TempDir(), "cap.jpg")
+	writeImage(t, testCanvas(640, 360, black).drawNoise(CropBox{0, 44, 640, 272}, 1), path)
+	body, _ := os.ReadFile(path)
+	_, a, source, before := imageBorderFixture(t, body, nil)
+
+	outcome, err := processImage(context.Background(), a, source)
+	if err != nil || outcome != outcomeTranscoded {
+		t.Fatalf("outcome %v, err %v", outcome, err)
+	}
+	after := readImageMappingT(t, a, source.Key)
+	if after.Border == nil || !reflect.DeepEqual(after.Border.Crop, &CropBox{0, 44, 640, 272}) {
+		t.Fatalf("border = %+v", after.Border)
+	}
+	if after.PDQHash != before.PDQHash || after.HashedAt != before.HashedAt || after.HasherVersion != before.HasherVersion {
+		t.Errorf("hash fields changed: %+v", after)
+	}
+
+	// Measured now: the next sweep is a cache hit.
+	if outcome, err := processImage(context.Background(), a, source); err != nil || outcome != outcomeCached {
+		t.Errorf("second pass: outcome %v, err %v", outcome, err)
+	}
+	// With detection off, an unmeasured image is a cache hit too.
+	_, off, offSource, _ := imageBorderFixture(t, body, nil)
+	off.cfg.ImageBorderDetection = false
+	if outcome, err := processImage(context.Background(), off, offSource); err != nil || outcome != outcomeCached {
+		t.Errorf("detection off: outcome %v, err %v", outcome, err)
+	}
+}
+
+func TestProcessImageRecordsUnmeasurableImages(t *testing.T) {
+	requireImageMagick(t)
+	_, a, source, _ := imageBorderFixture(t, []byte("not an image"), nil)
+	outcome, err := processImage(context.Background(), a, source)
+	if err != nil || outcome != outcomeTranscoded {
+		t.Fatalf("outcome %v, err %v: a border failure must not fail the image", outcome, err)
+	}
+	m := readImageMappingT(t, a, source.Key)
+	if m.Border == nil || m.Border.Error == "" || m.Border.Crop != nil || m.Border.DetectorVersion != ImageBorderDetectorVersion {
+		t.Fatalf("border = %+v, want a recorded failure", m.Border)
+	}
+	if outcome, _ := processImage(context.Background(), a, source); outcome != outcomeCached {
+		t.Errorf("a recorded failure is retried every sweep (outcome %v)", outcome)
+	}
+}
+
+func TestProcessImageSkipsBorderCheckOfReplacedImage(t *testing.T) {
+	fake, a, source, before := imageBorderFixture(t, []byte("listed bytes"), nil)
+	fake.mu.Lock()
+	fake.objects["src/"+source.Key] = []byte("replaced since listing")
+	fake.mu.Unlock()
+	outcome, err := processImage(context.Background(), a, source)
+	if err != nil || outcome != outcomeCached {
+		t.Fatalf("outcome %v, err %v", outcome, err)
+	}
+	if m := readImageMappingT(t, a, source.Key); !reflect.DeepEqual(*m, before) {
+		t.Errorf("mapping changed: %+v", m)
+	}
+}
+
+func TestProcessImageBorderCheckDownloadFailureIsNotAFailure(t *testing.T) {
+	fake, a, source, _ := imageBorderFixture(t, []byte("bytes"), nil)
+	fake.mu.Lock()
+	delete(fake.objects, "src/"+source.Key)
+	fake.mu.Unlock()
+	if outcome, err := processImage(context.Background(), a, source); err != nil || outcome != outcomeCached {
+		t.Fatalf("outcome %v, err %v", outcome, err)
+	}
+}
+
+func TestLoadConfigImageBorderDetection(t *testing.T) {
+	t.Setenv("BUCKETS_CONFIG_FILE", "")
+	t.Setenv("BUCKETS_CONFIG", `[{"source":{"bucket":"src-a","endpoint":"https://r2.example.com"},"dest":{"bucket":"dest-a","endpoint":"https://r2.example.com"},"accessKeyId":"ak","secretAccessKey":"sk"}]`)
+	for env, want := range map[string]bool{"": false, "false": false, "true": true} {
+		t.Setenv("IMAGE_BORDER_DETECTION", env)
+		cfg, err := LoadConfig(PlatformLocal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.ImageBorderDetection != want {
+			t.Errorf("IMAGE_BORDER_DETECTION=%q gave %v", env, cfg.ImageBorderDetection)
+		}
+	}
+}

@@ -32,6 +32,9 @@ wake on Redis or an HTTP endpoint — see `core.Serve` and
   for near-duplicate detection. The worker computes hashes only — all duplicate
   decisioning stays in the consuming app. Requires the `pdq-photo-hasher` binary
   on `PATH` (or `PDQ_HASHER_PATH`); see [`Dockerfile.imagehasher`](./Dockerfile.imagehasher).
+  With `IMAGE_BORDER_DETECTION=true` it also records each image's flat-colour
+  border (`border`), decoded with ImageMagick (in the image); see
+  [docs/INTEGRATION.md §6](./docs/INTEGRATION.md#6-images-cmdimagehasher).
 
 For a single resource-limited Go worker serving independent bucket pairs, see
 [Multi-tenant operation](./docs/MULTI_TENANT.md).

@@ -280,6 +280,7 @@ Each pair JSON object:
 | `REENCODE_BELOW_VERSION`      |    no    | —                    | Re-encode outputs an older encoder laid out wrongly (see above)               |
 | `AUTO_CROP`                   |    no    | `off`                | Go worker: `detect` measures black bars, `on` also removes them (SPEC §6c)    |
 | `AUTO_CROP_BACKFILL`          |    no    | `false`              | Go worker: check already-encoded content under the current `AUTO_CROP` mode   |
+| `IMAGE_BORDER_DETECTION`      |    no    | `false`              | `cmd/imagehasher`: record solid image borders (INTEGRATION.md §6)             |
 | `SCENE_ANALYSIS`              |    no    | `false`              | Go worker: write `scenes.json` + cut thumbnails for new encodes (SPEC §6a)    |
 | `SCENE_THRESHOLD`             |    no    | `8`                  | Lowest `scdet` score (0–100) recorded as a cut                                |
 | `SCENE_THUMBNAIL_THRESHOLD`   |    no    | `12`                 | Lowest cut score that gets a thumbnail                                        |
