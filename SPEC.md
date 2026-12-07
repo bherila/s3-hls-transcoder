@@ -237,6 +237,8 @@ Go worker only. `AUTO_CROP` is `off` (default), `detect` or `on`; a pair's `auto
 6. **Backfill** (`AUTO_CROP_BACKFILL=true`). A mapping-cache hit whose `autoCropCheck` differs from the current stamp is checked during the sweep:
    - Content already encoded with a crop is stamped; it is never re-encoded to bring bars back.
    - A current measurement already in `metadata.json` is reused. Otherwise the source is measured in place through a presigned URL, which reads the whole object but decodes only keyframes.
+   - A measurement made in place is kept only if a HEAD afterwards still finds the mapping's ETag and size, so a source replaced meanwhile cannot lend its bars to the old content.
+   - A check that cannot complete (a failed read or measurement, or a replaced source) is logged, and the cached output is kept unstamped for a later sweep. It never counts as a failure of the source or adds to its tombstone.
    - Under `on`, content with bars is re-encoded in place under the same content ID, like a `REENCODE_BELOW_VERSION` re-encode, reusing that measurement.
    - Otherwise the measurement is written to `metadata.json` and the mapping is stamped.
    - Switching `detect` to `on` therefore re-encodes only the content `detect` found bars in, without measuring again.

@@ -3,7 +3,11 @@ package core
 import (
 	"context"
 	"os"
+	"strings"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
 // measureAutoCrop measures a downloaded source's black bars under the pair's
@@ -56,6 +60,12 @@ func (a pairArgs) autoCropBackfillDue(m SourceMapping) bool {
 // measurement recorded in metadata.json and the mapping stamped, so it is not
 // checked again until the mode or detector changes. Content already encoded
 // with a crop is never re-encoded to put the bars back.
+//
+// The content is already playable, so a check that cannot be completed (a
+// failed read or measurement, or a source replaced while it was measured) is
+// logged and the cached output kept unstamped for a later sweep: it must
+// never count as a failure of the source. Only cancellation and failed writes
+// are returned as errors.
 func autoCropBackfillNeedsReencode(ctx context.Context, a pairArgs, source SourceObject, existing SourceMapping) (bool, *AutoCropResult, error) {
 	dest := a.pair.Dest.Bucket
 	mode := a.pair.AutoCrop
@@ -63,10 +73,21 @@ func autoCropBackfillNeedsReencode(ctx context.Context, a pairArgs, source Sourc
 		existing.AutoCropCheck = autoCropStamp(mode)
 		return WriteMapping(ctx, a.destClient, dest, existing)
 	}
+	skip := func(reason string, err error) (bool, *AutoCropResult, error) {
+		if ctx.Err() != nil {
+			return false, nil, ctx.Err()
+		}
+		fields := Fields{"sourceKey": source.Key, "contentId": existing.ContentID}
+		if err != nil {
+			fields["error"] = err.Error()
+		}
+		a.logger.Warn("black-bar check skipped; keeping the cached output: "+reason, fields)
+		return false, nil, nil
+	}
 
 	md, err := ReadMetadata(ctx, a.destClient, dest, existing.ContentID)
 	if err != nil {
-		return false, nil, err
+		return skip("reading metadata.json failed", err)
 	}
 	if md == nil {
 		a.logger.Warn("content has no metadata.json; not checked for black bars", Fields{"sourceKey": source.Key, "contentId": existing.ContentID})
@@ -78,23 +99,22 @@ func autoCropBackfillNeedsReencode(ctx context.Context, a pairArgs, source Sourc
 
 	res := md.AutoCrop
 	if res == nil || res.DetectorVersion < AutoCropDetectorVersion {
-		url, err := PresignGet(ctx, a.sourceClient, a.pair.Source.Bucket, source.Key, 15*time.Minute)
-		if err != nil {
-			return false, nil, err
-		}
-		probe, err := ProbeSource(ctx, url)
-		if err != nil {
-			return false, nil, err
-		}
-		workDir, err := os.MkdirTemp("", "autocrop-")
-		if err != nil {
-			return false, nil, err
-		}
-		defer os.RemoveAll(workDir)
 		started := time.Now()
-		if res, err = DetectAutoCrop(ctx, url, probe.FrameWidth, probe.FrameHeight, workDir); err != nil {
-			return false, nil, err
+		measured, err := measureMappedSource(ctx, a, source.Key)
+		if err != nil {
+			return skip("measuring the source failed", err)
 		}
+		// The presigned URL names only the key: make sure the bytes measured
+		// are still the ones this content was encoded from, so a replacement
+		// uploaded meanwhile cannot lend its bars to the old content.
+		same, err := sourceUnchanged(ctx, a, source.Key, existing.SourceEtag, existing.SourceSize)
+		if err != nil {
+			return skip("re-checking the source failed", err)
+		}
+		if !same {
+			return skip("the source changed while it was measured", nil)
+		}
+		res = measured
 		res.Mode = mode
 		a.logger.Info("measured black bars of encoded content", Fields{
 			"sourceKey": source.Key, "contentId": existing.ContentID, "mode": mode,
@@ -112,4 +132,35 @@ func autoCropBackfillNeedsReencode(ctx context.Context, a pairArgs, source Sourc
 		}
 	}
 	return false, nil, stamp()
+}
+
+// measureMappedSource probes and measures a source object in place.
+func measureMappedSource(ctx context.Context, a pairArgs, key string) (*AutoCropResult, error) {
+	url, err := PresignGet(ctx, a.sourceClient, a.pair.Source.Bucket, key, 15*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	probe, err := ProbeSource(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	workDir, err := os.MkdirTemp("", "autocrop-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(workDir)
+	return DetectAutoCrop(ctx, url, probe.FrameWidth, probe.FrameHeight, workDir)
+}
+
+// sourceUnchanged reports whether the source object still has the ETag and
+// size a mapping recorded (false when it is gone).
+func sourceUnchanged(ctx context.Context, a pairArgs, key, etag string, size int64) (bool, error) {
+	out, err := a.sourceClient.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(a.pair.Source.Bucket), Key: aws.String(key)})
+	if err != nil {
+		if IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return strings.Trim(aws.ToString(out.ETag), `"`) == etag && aws.ToInt64(out.ContentLength) == size, nil
 }
