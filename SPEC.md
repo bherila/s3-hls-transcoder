@@ -115,13 +115,13 @@ Strict sequence. Steps numbered for cross-reference; side effects called out exp
       - Held by live worker (within `lockTtlSeconds`) → skip this pair cleanly.
       - Held but stale (past TTL) → DELETE and re-PUT atomically; if a third worker beat us, return.
    2. **Scan source bucket** with pagination. If the pair has an exclude prefix, its exclusion markers are listed first (§1.1a); a failure there skips the rest of this pair for the pass, cleanup included. For each video key, in listing order (an excluded key is skipped and counted as `excluded`):
-      1. **Mapping cache check.** GET `<dest>/mappings/<source-key>.json`. If it exists with matching `sourceEtag` AND `sourceSize` → skip (counted as `cached`) — unless `REENCODE_BELOW_VERSION` is set and the mapping's `encoderVersion` is older, in which case the source is probed via a presigned URL and either restamped (layout already correct) or re-encoded (step 3 is then skipped for it). See PLAN.md "Re-encoding outputs from older encoders". _(Go worker only.)_
+      1. **Mapping cache check.** GET `<dest>/mappings/<source-key>.json`. If it exists with matching `sourceEtag` AND `sourceSize` → skip (counted as `cached`) — unless `REENCODE_BELOW_VERSION` is set and the mapping's `encoderVersion` is older, in which case the source is probed via a presigned URL and either restamped (layout already correct) or re-encoded (step 3 is then skipped for it). See PLAN.md "Re-encoding outputs from older encoders". _(Go worker only.)_ With `AUTO_CROP_BACKFILL=true`, a hit whose mapping lacks the current AUTO_CROP stamp is checked for black bars instead (§6c) and re-encoded only if it needs cropping.
       2. **Stream-and-hash.** Single GET of source bytes; in parallel compute SHA-256 of bytes and write to a temp file.
       3. **Byte-hash dedup.** If `<dest>/by-id/sha256:<hash>/master.m3u8` exists → write mapping pointing at it (counted as `deduped`); skip transcode.
       4. **Acquire per-video lease** at `<dest>/by-id/sha256:<hash>/.processing` via conditional PUT.
          - Held → counted as `busy`, skip this video.
       5. **Probe.** Run `ffprobe` to extract display resolution (rotation applied), duration, audio presence, bitrate.
-      6. **Compute effective ladder.** Keep rungs whose short edge is at or below the source's short edge, sized to the source's aspect ratio and orientation, with video bitrate capped near the source's. No upscaling, no padding.
+      6. **Compute effective ladder.** Keep rungs whose short edge is at or below the source's short edge, sized to the source's aspect ratio and orientation, with video bitrate capped near the source's. No upscaling, no padding. With `AUTO_CROP` set to `detect` or `on`, the black bars are measured first, and under `on` a crop is applied to every rung (§6c). _(Go worker only.)_
       7. **Fingerprint** the source via dHash on keyframes sampled at `fps=1/2`, 9×8 grayscale.
       8. **Perceptual match search.** Read `<dest>/fingerprints/index.json` and compare against entries with comparable frame count (within 0.7 ratio prefilter). Similarity = 1 − meanHammingDist / 64.
          - Best similarity ≥ `PERCEPTUAL_THRESHOLD` (default 0.95): log the candidate match, its quality comparison, and `actedUpon: false`; continue without reusing, repointing, or deleting the matched content.
@@ -218,10 +218,29 @@ Go worker only. **Playback timeline:** a frame's playback time is its presentati
 4. Otherwise: read `master.m3u8`, pick the highest-resolution variant (then highest bandwidth), and fetch its init segment, its first segment (for the first decode time), and the segment the playlist places `ms` in plus its neighbours (B-frame delay can put a segment's last frames past the next segment's playlist start; the allowance past the playlist's end is the measured first presentation time minus first decode time, clamped to zero). The concatenation is decoded with `-copyts`, and the first frame whose presentation time is at least first decode time + `ms`/1000 is written as `frames/<ms>_thumb.jpg` (240 px short edge), then `frames/<ms>.jpg` (rendition size), the completion marker.
 5. Requests that cannot succeed (no master playlist, a missing object, a time past the end, no frame decoded, a playlist reference escaping the content directory) get `frames/<ms>.error.json` (`{error, failedAt}`). Other failures are logged and retried on the next run.
 6. The worker never deletes requests; the app removes each after reading its result.
-7. **Re-encodes keep frames.** A re-encode (`REENCODE_BELOW_VERSION`) replaces the HLS tree under the same content ID and leaves `frames/` untouched: a published frame is permanent, and one cut from an earlier encode keeps being served, since it still shows that moment. The worker never commits a result from output that is being rewritten:
+7. **Re-encodes keep frames.** A re-encode (`REENCODE_BELOW_VERSION`, or the AUTO_CROP backfill of §6c) replaces the HLS tree under the same content ID and leaves `frames/` untouched: a published frame is permanent, and one cut from an earlier encode keeps being served, since it still shows that moment. The worker never commits a result from output that is being rewritten:
    - While a live per-video lease whose `purpose` is `transcode` (or empty, from an older worker) exists, a request is deferred and retried on a later run. A `scene-analysis` lease does not defer it, since the analysis leaves the HLS tree alone.
    - The output's generation (`metadata.json`'s `encoderVersion` and `encodedAt`) and the lease are checked again after extraction. If a transcode began or the generation changed, nothing is written, neither frame nor error marker, and the request is retried.
    - Deferred requests are counted as `deferred` in the run summary log.
+
+---
+
+## 6c. Black-bar removal (AUTO_CROP, AUTO_CROP_BACKFILL)
+
+Go worker only. `AUTO_CROP` is `off` (default), `detect` or `on`; a pair's `autoCrop` overrides it.
+
+1. **Measure.** ffmpeg's `cropdetect` (`limit=0.094`, per frame) runs over the source's keyframes. With fewer than 5 keyframes it runs at 8 fps over the decoded frames instead. Each frame gives the box outside which it is black, in upright decoded-frame pixels (rotation applied, before non-square pixels are stretched).
+2. **Decide.** Frames with no picture (fades, black scenes) are ignored; fewer than 5 frames with a picture means no crop. The crop is the **union** of every frame's picture box, so anything that ever appears in the bars (a title, subtitles placed in the letterbox) is kept for the whole video. A side is trimmed only if its bar is at least 2% of that dimension and 8 px. Edges round outward to even pixels. A crop keeping less than 20% (or 32 px) of either dimension is discarded as a misreading.
+3. **Encode** (`on` only). The crop is applied before scaling, and each rung keeps the scale it would have had for the full frame: a letterboxed 1920×1080 film becomes a 1920×804 top rung, not a 720p one. Rung names and bitrates are unchanged. Scene thumbnails are cut from the same picture; fingerprints still use the full frame.
+4. **Record.** `metadata.json` gains `autoCrop` (`mode`, `detectorVersion`, `frameWidth`, `frameHeight`, `samples`, `crop`, `applied`); `ladder` holds the cropped output sizes and `source` still describes the full frame. The mapping gains `autoCropCheck` (`<mode>/<detectorVersion>`) once its content has been measured under the current mode. A byte-hash dedup mapping gets no stamp, because its content may have been encoded under another mode.
+5. **Failure.** A measurement that fails is logged and the source is encoded without a crop, with no stamp, so a later backfill measures it again. It never fails the source.
+6. **Backfill** (`AUTO_CROP_BACKFILL=true`). A mapping-cache hit whose `autoCropCheck` differs from the current stamp is checked during the sweep:
+   - Content already encoded with a crop is stamped; it is never re-encoded to bring bars back.
+   - A current measurement already in `metadata.json` is reused. Otherwise the source is measured in place through a presigned URL, which reads the whole object but decodes only keyframes.
+   - Under `on`, content with bars is re-encoded in place under the same content ID, like a `REENCODE_BELOW_VERSION` re-encode, reusing that measurement.
+   - Otherwise the measurement is written to `metadata.json` and the mapping is stamped.
+   - Switching `detect` to `on` therefore re-encodes only the content `detect` found bars in, without measuring again.
+7. Bumping `AutoCropDetectorVersion` makes the backfill measure everything again.
 
 ---
 
@@ -256,6 +275,7 @@ Budget < runtime < lock-TTL is invariant. Setting multipliers that violate this 
 - **Bitrate cap.** Each rung's video bitrate is `min(rung, max(200, round(1.25 × source kbps)))` when the source bitrate is known.
 - If the source has no audio, audio rungs are omitted from the ffmpeg variant map (the master playlist still lists the variants without `AUDIO`).
 - Codec is fixed at v1: H.264 + AAC. HEVC/AV1 are out of scope (see [FUTURE.md](./FUTURE.md)).
+- **Black bars** (`AUTO_CROP=on`, Go worker): rungs are chosen for the full frame, then each is cropped by the same share (§6c), so output sizes may be narrower or shorter than the rung name suggests.
 - Override the ladder via the `HLS_LADDER` env var (JSON array of `{name, width, height, videoBitrateKbps, audioBitrateKbps}`). `width`/`height` are a landscape reference box; only their minimum (the short edge) selects and sizes the rung. `metadata.json`'s `ladder` records the actual output size of each rung.
 
 ---
@@ -270,7 +290,7 @@ Bucket configuration is loaded in this priority order (first match wins):
 2. `BUCKETS_CONFIG` — JSON literal containing an array of pair objects.
 3. `SOURCE_*` / `DEST_*` env vars — single-pair fallback.
 
-Per-source options follow the same split: `SOURCE_PREFIX` / `SOURCE_EXCLUDE_PREFIX` in single-pair mode, `source.prefix` / `source.excludePrefix` in each pair object. The single-pair variables are not a fallback for structured pairs.
+Per-source options follow the same split: `SOURCE_PREFIX` / `SOURCE_EXCLUDE_PREFIX` in single-pair mode, `source.prefix` / `source.excludePrefix` in each pair object. The single-pair variables are not a fallback for structured pairs. `AUTO_CROP` is the exception: it is the default for every pair, and a pair's root-level `autoCrop` overrides it.
 
 ### 10.2 Credential cascade (per bucket within a pair)
 

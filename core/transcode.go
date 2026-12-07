@@ -24,6 +24,9 @@ type TranscodeOptions struct {
 	// MediaTag names this encode's segment and init objects (see
 	// versionHLSTree). Empty means a fresh newMediaTag().
 	MediaTag string
+	// Crop, when set, encodes only this part of the decoded frame (AUTO_CROP);
+	// Ladder must already be sized for it (croppedLadder).
+	Crop *CropBox
 }
 
 // TranscodeToHLS produces an HLS ABR ladder (fMP4/CMAF) under OutputDir:
@@ -81,7 +84,13 @@ func buildHLSArgs(opts TranscodeOptions) []string {
 	for i := range ladder {
 		splitOutputs += fmt.Sprintf("[v%d]", i)
 	}
-	splitClause := fmt.Sprintf("[0:v]split=%d%s", len(ladder), splitOutputs)
+	// A crop comes first: it is in decoded-frame pixels, before each rung's
+	// scale squares the pixels (setsar=1).
+	crop := ""
+	if opts.Crop != nil {
+		crop = opts.Crop.Filter() + ","
+	}
+	splitClause := fmt.Sprintf("[0:v]%ssplit=%d%s", crop, len(ladder), splitOutputs)
 	scaleClauses := ""
 	for i, rung := range ladder {
 		if i > 0 {

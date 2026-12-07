@@ -19,6 +19,11 @@ type ProbeResult struct {
 	Width    int
 	Height   int
 	Rotation int
+	// FrameWidth/FrameHeight are the decoded frame size with rotation applied
+	// but without the SAR: the pixel grid ffmpeg filters (cropdetect, crop)
+	// see. They equal Width/Height unless the pixels aren't square.
+	FrameWidth  int
+	FrameHeight int
 	// Anamorphic is true when the stream's pixels aren't square (SAR ≠ 1:1);
 	// Width already includes the SAR.
 	Anamorphic      bool
@@ -105,17 +110,21 @@ func parseProbeOutput(raw []byte, input string) (*ProbeResult, error) {
 		width = int(math.Round(float64(width) * float64(num) / float64(den)))
 		anamorphic = true
 	}
+	frameWidth, frameHeight := video.Width, video.Height
 	if rotation%180 != 0 {
 		width, height = height, width
+		frameWidth, frameHeight = frameHeight, frameWidth
 	}
 	res := &ProbeResult{
-		Width:      width,
-		Height:     height,
-		Rotation:   rotation,
-		Anamorphic: anamorphic,
-		VideoCodec: video.CodecName,
-		HasAudio:   audio != nil,
-		FrameRate:  streamFrameRate(video),
+		Width:       width,
+		Height:      height,
+		FrameWidth:  frameWidth,
+		FrameHeight: frameHeight,
+		Rotation:    rotation,
+		Anamorphic:  anamorphic,
+		VideoCodec:  video.CodecName,
+		HasAudio:    audio != nil,
+		FrameRate:   streamFrameRate(video),
 	}
 	if data.Format.Duration != "" {
 		if d, err := strconv.ParseFloat(data.Format.Duration, 64); err == nil {

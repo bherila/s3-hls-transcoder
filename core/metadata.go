@@ -50,6 +50,10 @@ type OutputMetadata struct {
 	// predates the field; an empty list means checked, none found. Advisory
 	// only: consumers must filter to content they may relate (see SPEC §5).
 	PerceptualMatches *[]MetadataPerceptualMatch `json:"perceptualMatches,omitempty"`
+	// AutoCrop is the black-bar measurement (AUTO_CROP=detect or on); absent
+	// when the content was never measured. When Applied, Ladder describes the
+	// cropped picture and every rendition, scene thumbnail and frame shows it.
+	AutoCrop *AutoCropResult `json:"autoCrop,omitempty"`
 }
 
 // HasCurrentSceneAnalysis reports whether the metadata points at a scene

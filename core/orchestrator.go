@@ -73,21 +73,37 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 		return 0, err
 	}
 	reencode := false
+	// knownCrop is a black-bar measurement of the mapped content made by the
+	// AUTO_CROP backfill check, reused if these are still the same bytes.
+	var knownCrop *AutoCropResult
 	if IsCachedMapping(existing, source.ETag, source.Size) {
-		if a.cfg.ReencodeBelowVersion == "" || !versionBelow(existing.EncoderVersion, a.cfg.ReencodeBelowVersion) {
+		switch {
+		case a.cfg.ReencodeBelowVersion != "" && versionBelow(existing.EncoderVersion, a.cfg.ReencodeBelowVersion):
+			stale, err := legacyOutputNeedsReencode(ctx, a, source, *existing)
+			if err != nil {
+				return 0, err
+			}
+			if !stale {
+				a.noteCachedSource(source, *existing)
+				return outcomeCached, nil
+			}
+			a.logger.Info("re-encoding legacy output", Fields{"sourceKey": source.Key, "contentId": existing.ContentID, "encoderVersion": existing.EncoderVersion})
+		case a.autoCropBackfillDue(*existing):
+			stale, measured, err := autoCropBackfillNeedsReencode(ctx, a, source, *existing)
+			if err != nil {
+				return 0, err
+			}
+			if !stale {
+				a.noteCachedSource(source, *existing)
+				return outcomeCached, nil
+			}
+			a.logger.Info("re-encoding to remove black bars", Fields{"sourceKey": source.Key, "contentId": existing.ContentID, "crop": measured.Crop})
+			knownCrop = measured
+		default:
 			a.logger.Debug("mapping cache hit", Fields{"sourceKey": source.Key})
 			a.noteCachedSource(source, *existing)
 			return outcomeCached, nil
 		}
-		stale, err := legacyOutputNeedsReencode(ctx, a, source, *existing)
-		if err != nil {
-			return 0, err
-		}
-		if !stale {
-			a.noteCachedSource(source, *existing)
-			return outcomeCached, nil
-		}
-		a.logger.Info("re-encoding legacy output", Fields{"sourceKey": source.Key, "contentId": existing.ContentID, "encoderVersion": existing.EncoderVersion})
 		reencode = true
 	}
 
@@ -128,6 +144,7 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 			"sourceKey": source.Key, "mappedContentId": existing.ContentID, "contentId": contentID,
 		})
 		reencode = false
+		knownCrop = nil
 	}
 
 	// 4. Byte-hash dedup.
@@ -137,7 +154,9 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	}
 	if exists && !reencode {
 		a.logger.Info("byte-hash dedup hit", Fields{"sourceKey": source.Key, "contentId": contentID})
-		if err := writeMappingWithRefs(ctx, a, buildMapping(source, a.pair, contentID), existing, true); err != nil {
+		// The content was encoded under whatever mode applied then, so the
+		// mapping carries no AUTO_CROP stamp: the backfill checks it.
+		if err := writeMappingWithRefs(ctx, a, buildMapping(source, a.pair, contentID, ""), existing, true); err != nil {
 			return 0, err
 		}
 		clearTombstone(ctx, a, source.Key)
@@ -166,8 +185,21 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	}
 	a.logger.Info("probed source", Fields{"sourceKey": source.Key, "width": probe.Width, "height": probe.Height, "rotation": probe.Rotation, "hasAudio": probe.HasAudio})
 
-	// 7. Effective ladder.
+	// 7. Black bars (AUTO_CROP), then the effective ladder. A crop keeps the
+	// rungs chosen for the full frame and only drops the bars from each.
+	autoCrop, err := measureAutoCrop(ctx, a, localSource, probe, tempDir, source.Key, knownCrop)
+	if err != nil {
+		return 0, err
+	}
 	ladder := computeEffectiveLadder(a.cfg.Ladder, probe.Width, probe.Height, probe.BitrateKbps, probe.VideoCodec)
+	var crop *CropBox
+	if autoCrop != nil && a.pair.AutoCrop == AutoCropOn && autoCrop.Crop != nil {
+		crop = autoCrop.Crop
+		autoCrop.Applied = true
+		cropW, cropH := croppedDisplaySize(*crop, probe.FrameWidth, probe.FrameHeight, probe.Width, probe.Height)
+		ladder = croppedLadder(ladder, probe.Width, probe.Height, cropW, cropH)
+		a.logger.Info("removing black bars", Fields{"sourceKey": source.Key, "crop": crop, "frameWidth": probe.FrameWidth, "frameHeight": probe.FrameHeight})
+	}
 
 	// 8. Fingerprint.
 	fp, err := FingerprintVideo(ctx, localSource, 2)
@@ -200,7 +232,7 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	// 10. Transcode.
 	outputDir := filepath.Join(tempDir, "hls")
 	a.logger.Info("transcoding", Fields{"sourceKey": source.Key, "rungs": rungNames(ladder)})
-	if err := TranscodeToHLS(ctx, TranscodeOptions{Input: localSource, OutputDir: outputDir, Ladder: ladder, HasAudio: probe.HasAudio}); err != nil {
+	if err := TranscodeToHLS(ctx, TranscodeOptions{Input: localSource, OutputDir: outputDir, Ladder: ladder, HasAudio: probe.HasAudio, Crop: crop}); err != nil {
 		return 0, err
 	}
 
@@ -219,13 +251,17 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	}
 
 	// 13. Metadata + mapping.
-	md := OutputMetadata{ContentID: contentID, EncoderVersion: Version, EncodedAt: nowISO(), Source: MetadataSource{Width: probe.Width, Height: probe.Height, DurationSeconds: probe.DurationSeconds, BitrateKbps: probe.BitrateKbps, FrameRate: probe.FrameRate}, Ladder: ladder, PerceptualMatches: MetadataMatches(matches)}
+	md := OutputMetadata{ContentID: contentID, EncoderVersion: Version, EncodedAt: nowISO(), Source: MetadataSource{Width: probe.Width, Height: probe.Height, DurationSeconds: probe.DurationSeconds, BitrateKbps: probe.BitrateKbps, FrameRate: probe.FrameRate}, Ladder: ladder, PerceptualMatches: MetadataMatches(matches), AutoCrop: autoCrop}
 	if err := WriteMetadata(ctx, a.destClient, dest, md); err != nil {
 		return 0, err
 	}
 	// A re-encode overwrites content other keys may already reference, so the
 	// reverse index must be seeded from them rather than started fresh.
-	if err := writeMappingWithRefs(ctx, a, buildMapping(source, a.pair, contentID), existing, reencode); err != nil {
+	stamp := ""
+	if autoCrop != nil {
+		stamp = autoCropStamp(a.pair.AutoCrop)
+	}
+	if err := writeMappingWithRefs(ctx, a, buildMapping(source, a.pair, contentID, stamp), existing, reencode); err != nil {
 		return 0, err
 	}
 	a.logger.Info("transcode complete", Fields{"sourceKey": source.Key, "contentId": contentID})
@@ -282,7 +318,7 @@ func publishSceneAnalysis(ctx context.Context, a pairArgs, contentID, localSourc
 	analysis, err := AnalyzeScenes(actx, SceneOptions{
 		Input: localSource, ContentID: contentID, DurationSeconds: durationSeconds,
 		Threshold: a.cfg.SceneThreshold, ThumbnailThreshold: a.cfg.SceneThumbnailThreshold,
-		PlaybackLeadSeconds: lead, OutputDir: outDir,
+		PlaybackLeadSeconds: lead, OutputDir: outDir, Crop: md.AppliedCrop(),
 	})
 	if err != nil {
 		return err
@@ -404,13 +440,13 @@ func writeMappingWithRefs(ctx context.Context, a pairArgs, m SourceMapping, prev
 	return nil
 }
 
-func buildMapping(source SourceObject, pair BucketPair, contentID string) SourceMapping {
+func buildMapping(source SourceObject, pair BucketPair, contentID, autoCropCheck string) SourceMapping {
 	return SourceMapping{
 		SourceKey: source.Key, SourceBucket: pair.Source.Bucket, SourceEndpoint: pair.Source.Endpoint,
 		SourceEtag: source.ETag, SourceSize: source.Size,
 		SourceLastModified: source.LastModified.UTC().Format(time.RFC3339Nano),
 		ContentID:          contentID, HLSRoot: MasterPlaylistKey(contentID),
-		EncodedAt: nowISO(), EncoderVersion: Version,
+		EncodedAt: nowISO(), EncoderVersion: Version, AutoCropCheck: autoCropCheck,
 	}
 }
 
