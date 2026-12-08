@@ -92,13 +92,12 @@ var imageMagickCandidates = []string{"/usr/bin/convert", "/usr/local/bin/convert
 
 // ImageMagickAvailable reports whether the ImageMagick binary that border
 // detection runs (IMAGEMAGICK_PATH, a known location or `convert` on PATH)
-// exists.
-func ImageMagickAvailable() bool {
-	path := findImageMagick()
-	if filepath.IsAbs(path) || strings.ContainsRune(path, filepath.Separator) {
-		fi, err := os.Stat(path)
-		return err == nil && !fi.IsDir()
-	}
+// exists and can be executed.
+func ImageMagickAvailable() bool { return runnable(findImageMagick()) }
+
+// runnable reports whether path names an executable file. A bare name is
+// looked up on PATH; a path is checked as it is, execute permission included.
+func runnable(path string) bool {
 	_, err := exec.LookPath(path)
 	return err == nil
 }
