@@ -58,6 +58,24 @@ already right and the mapping and metadata are just restamped. Otherwise it is r
 the same `by-id/<contentId>/` tree. Content another key already re-encoded is restamped too, so
 each output is checked once. Unset the variable once a full sweep reports no re-encodes.
 
+0.3.0 tone-maps HDR sources (HLG, PQ) to SDR BT.709 (see below). With
+`REENCODE_BELOW_VERSION=0.3.0`, an older output is re-encoded when its source probes as HDR
+and its metadata lacks `toneMapped`, and restamped otherwise, so an SDR library costs one
+probe per video, not a re-encode. The layout check above still applies to outputs from before
+0.2.0.
+
+### HDR sources
+
+An HDR source (transfer `arib-std-b67` or `smpte2084`) is converted once, after any AUTO_CROP
+crop and before the ladder split, with
+`zscale (linearize, BT.2020, npl=100) → tonemap=mobius → zscale (BT.709, tv range) → yuv420p`. The first
+zscale also resizes to the largest rung, so the float conversion of a 4K source runs at 1080p
+cost. Renditions are tagged BT.709 (`-color_primaries/-color_trc/-colorspace bt709`). Scene
+thumbnails apply the same chain. SDR sources get byte-identical arguments to 0.2.0. Dolby
+Vision profile 5 is detected and left as before (logged). Fingerprints are still computed
+from the untouched source, so they do not change on re-encode. This needs an ffmpeg with
+`zscale` (libzimg); the Alpine and Debian packages have it.
+
 
 ## Bucket layout
 
@@ -262,7 +280,7 @@ Each pair JSON object:
 | `DEST_SECRET_ACCESS_KEY`      |    †     | —                    | Env-level fallback                                                            |
 | `DEST_REGION`                 |    no    | `auto`               |                                                                               |
 | `HLS_LADDER`                  |    no    | (built-in)           | JSON array overriding ABR ladder                                              |
-| `REENCODE_BELOW_VERSION`      |    no    | —                    | Re-encode outputs an older encoder laid out wrongly (see above)               |
+| `REENCODE_BELOW_VERSION`      |    no    | —                    | Re-encode outputs an older encoder got wrong: layout before 0.2.0, HDR before 0.3.0 (see above) |
 | `AUTO_CROP`                   |    no    | `off`                | Go worker: `detect` measures black bars, `on` also removes them (SPEC §6c)    |
 | `AUTO_CROP_BACKFILL`          |    no    | `false`              | Go worker: check already-encoded content under the current `AUTO_CROP` mode   |
 | `IMAGE_BORDER_DETECTION`      |    no    | `false`              | `cmd/imagehasher`: record solid image borders (INTEGRATION.md §6)             |

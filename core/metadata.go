@@ -15,6 +15,15 @@ type MetadataSource struct {
 	// FrameRate is the probed average frame rate as a rational ("30000/1001"),
 	// so players can step one frame at a time. Empty when ffprobe reports none.
 	FrameRate string `json:"frameRate,omitempty"`
+	// ColorTransfer and ColorPrimaries are the source's colour tags as ffprobe
+	// names them ("arib-std-b67", "bt2020"); absent when untagged.
+	ColorTransfer  string `json:"colorTransfer,omitempty"`
+	ColorPrimaries string `json:"colorPrimaries,omitempty"`
+	// HDR is true when the source uses an HDR transfer (HLG or PQ), whether or
+	// not the renditions were tone-mapped (see OutputMetadata.ToneMapped).
+	HDR bool `json:"hdr,omitempty"`
+	// DolbyVisionProfile is the source's Dolby Vision profile, if any.
+	DolbyVisionProfile int `json:"dolbyVisionProfile,omitempty"`
 }
 
 // SceneAnalysisRef points at a content's scenes.json. Its presence in
@@ -54,6 +63,10 @@ type OutputMetadata struct {
 	// when the content was never measured. When Applied, Ladder describes the
 	// cropped picture and every rendition, scene thumbnail and frame shows it.
 	AutoCrop *AutoCropResult `json:"autoCrop,omitempty"`
+	// ToneMapped is true when an HDR source was converted to SDR BT.709 for
+	// the renditions, scene thumbnails and frames. An HDR source that is not
+	// tone-mapped (Dolby Vision profile 5) has source.hdr without this.
+	ToneMapped bool `json:"toneMapped,omitempty"`
 }
 
 // HasCurrentSceneAnalysis reports whether the metadata points at a scene

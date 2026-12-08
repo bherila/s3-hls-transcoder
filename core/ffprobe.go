@@ -34,6 +34,16 @@ type ProbeResult struct {
 	HasAudio        bool
 	// FrameRate is the video stream's frame rate as "num/den", or "" if unknown.
 	FrameRate string
+	// ColorTransfer, ColorPrimaries and ColorSpace are ffprobe's colour tags
+	// ("arib-std-b67", "bt2020", "bt2020nc"); "" when untagged.
+	ColorTransfer  string
+	ColorPrimaries string
+	ColorSpace     string
+	// DolbyVisionProfile is the Dolby Vision configuration's profile, 0 when
+	// the stream carries none.
+	DolbyVisionProfile int
+	// PixFmt is the decoded pixel format ("yuv420p", "yuv420p10le").
+	PixFmt string
 }
 
 type ffprobeStream struct {
@@ -46,9 +56,14 @@ type ffprobeStream struct {
 	SampleAspectRatio string `json:"sample_aspect_ratio"`
 	AvgFrameRate      string `json:"avg_frame_rate"`
 	RFrameRate        string `json:"r_frame_rate"`
+	ColorTransfer     string `json:"color_transfer"`
+	ColorPrimaries    string `json:"color_primaries"`
+	ColorSpace        string `json:"color_space"`
+	PixFmt            string `json:"pix_fmt"`
 	SideDataList      []struct {
 		SideDataType string  `json:"side_data_type"`
 		Rotation     float64 `json:"rotation"`
+		DVProfile    int     `json:"dv_profile"`
 	} `json:"side_data_list"`
 	Tags struct {
 		Rotate string `json:"rotate"`
@@ -125,6 +140,12 @@ func parseProbeOutput(raw []byte, input string) (*ProbeResult, error) {
 		VideoCodec:  video.CodecName,
 		HasAudio:    audio != nil,
 		FrameRate:   streamFrameRate(video),
+
+		ColorTransfer:      colorTag(video.ColorTransfer),
+		ColorPrimaries:     colorTag(video.ColorPrimaries),
+		ColorSpace:         colorTag(video.ColorSpace),
+		DolbyVisionProfile: dolbyVisionProfile(video),
+		PixFmt:             video.PixFmt,
 	}
 	if data.Format.Duration != "" {
 		if d, err := strconv.ParseFloat(data.Format.Duration, 64); err == nil {
@@ -180,6 +201,25 @@ func streamFrameRate(s *ffprobeStream) string {
 		}
 	}
 	return ""
+}
+
+// colorTag drops ffprobe's placeholders for an untagged property.
+func colorTag(v string) string {
+	switch v {
+	case "unknown", "unspecified", "reserved":
+		return ""
+	}
+	return v
+}
+
+// dolbyVisionProfile returns the stream's Dolby Vision profile, or 0.
+func dolbyVisionProfile(s *ffprobeStream) int {
+	for _, sd := range s.SideDataList {
+		if sd.SideDataType == "DOVI configuration record" {
+			return sd.DVProfile
+		}
+	}
+	return 0
 }
 
 // parseRatio parses "num:den" with both parts positive.

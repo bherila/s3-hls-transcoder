@@ -30,11 +30,19 @@ type ErrorTombstone struct {
 func TombstoneKey(sourceKey string) string { return tombstonePrefix + sourceKey + tombstoneSuffix }
 
 // Blocks reports whether this tombstone should suppress reprocessing of the
-// current source version: it must match the same ETag+size and have reached the
-// attempt ceiling. A changed source (new ETag/size) does not match, so a
-// re-uploaded/fixed file is retried.
+// current source version: it must match the same ETag+size, come from this
+// encoder version, and have reached the attempt ceiling. A changed source (new
+// ETag/size) does not match, so a re-uploaded/fixed file is retried; nor does
+// a failure recorded by an older encoder, which a newer one may have fixed
+// (0.3.0 encodes the 10-bit and 4:2:2 sources 0.2.0 failed on).
 func (t *ErrorTombstone) Blocks(etag string, size int64, maxAttempts int) bool {
-	return t != nil && t.SourceEtag == etag && t.SourceSize == size && t.Attempts >= maxAttempts
+	return t.sameAttempt(etag, size) && t.Attempts >= maxAttempts
+}
+
+// sameAttempt reports whether a new failure continues this tombstone's count:
+// the same source bytes failing on the same encoder version.
+func (t *ErrorTombstone) sameAttempt(etag string, size int64) bool {
+	return t != nil && t.SourceEtag == etag && t.SourceSize == size && t.EncoderVersion == Version
 }
 
 // ReadTombstone returns the tombstone for a source key, or nil if none exists.

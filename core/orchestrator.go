@@ -183,7 +183,14 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	if err != nil {
 		return 0, err
 	}
-	a.logger.Info("probed source", Fields{"sourceKey": source.Key, "width": probe.Width, "height": probe.Height, "rotation": probe.Rotation, "hasAudio": probe.HasAudio})
+	a.logger.Info("probed source", Fields{"sourceKey": source.Key, "width": probe.Width, "height": probe.Height, "rotation": probe.Rotation, "hasAudio": probe.HasAudio, "colorTransfer": probe.ColorTransfer})
+	toneMap := ""
+	if probe.ToneMappable() {
+		toneMap = probe.ColorTransfer
+		a.logger.Info("tone-mapping HDR source to SDR", Fields{"sourceKey": source.Key, "colorTransfer": probe.ColorTransfer, "dolbyVisionProfile": probe.DolbyVisionProfile})
+	} else if probe.IsHDR() {
+		a.logger.Info("HDR source cannot be tone-mapped; encoding as before", Fields{"sourceKey": source.Key, "colorTransfer": probe.ColorTransfer, "dolbyVisionProfile": probe.DolbyVisionProfile})
+	}
 
 	// 7. Black bars (AUTO_CROP), then the effective ladder. A crop keeps the
 	// rungs chosen for the full frame and only drops the bars from each.
@@ -232,7 +239,7 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	// 10. Transcode.
 	outputDir := filepath.Join(tempDir, "hls")
 	a.logger.Info("transcoding", Fields{"sourceKey": source.Key, "rungs": rungNames(ladder)})
-	if err := TranscodeToHLS(ctx, TranscodeOptions{Input: localSource, OutputDir: outputDir, Ladder: ladder, HasAudio: probe.HasAudio, Crop: crop}); err != nil {
+	if err := TranscodeToHLS(ctx, TranscodeOptions{Input: localSource, OutputDir: outputDir, Ladder: ladder, HasAudio: probe.HasAudio, Crop: crop, ToneMapTransfer: toneMap, ConvertToYUV420: probe.NeedsYUV420()}); err != nil {
 		return 0, err
 	}
 
@@ -251,7 +258,7 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	}
 
 	// 13. Metadata + mapping.
-	md := OutputMetadata{ContentID: contentID, EncoderVersion: Version, EncodedAt: nowISO(), Source: MetadataSource{Width: probe.Width, Height: probe.Height, DurationSeconds: probe.DurationSeconds, BitrateKbps: probe.BitrateKbps, FrameRate: probe.FrameRate}, Ladder: ladder, PerceptualMatches: MetadataMatches(matches), AutoCrop: autoCrop}
+	md := OutputMetadata{ContentID: contentID, EncoderVersion: Version, EncodedAt: nowISO(), Source: sourceMetadata(probe), Ladder: ladder, PerceptualMatches: MetadataMatches(matches), AutoCrop: autoCrop, ToneMapped: toneMap != ""}
 	if err := WriteMetadata(ctx, a.destClient, dest, md); err != nil {
 		return 0, err
 	}
@@ -318,7 +325,7 @@ func publishSceneAnalysis(ctx context.Context, a pairArgs, contentID, localSourc
 	analysis, err := AnalyzeScenes(actx, SceneOptions{
 		Input: localSource, ContentID: contentID, DurationSeconds: durationSeconds,
 		Threshold: a.cfg.SceneThreshold, ThumbnailThreshold: a.cfg.SceneThumbnailThreshold,
-		PlaybackLeadSeconds: lead, OutputDir: outDir, Crop: md.AppliedCrop(),
+		PlaybackLeadSeconds: lead, OutputDir: outDir, Crop: md.AppliedCrop(), ToneMap: md.SceneToneMap(),
 	})
 	if err != nil {
 		return err
@@ -342,13 +349,11 @@ func publishSceneAnalysis(ctx context.Context, a pairArgs, contentID, localSourc
 }
 
 // legacyOutputNeedsReencode decides whether a mapping written by an encoder
-// older than REENCODE_BELOW_VERSION must be re-encoded. Encoders before 0.2.0
-// fit every source into the ladder's landscape boxes, so only sources of a
-// different display aspect (portrait, square, 4:3, rotated phone video) came
-// out letterboxed. The source is probed in place through a presigned URL, so
-// deciding costs a few header reads, not a download. Content that another key
-// already re-encoded, or whose old layout was already right, has its mapping
-// restamped so it is never checked again.
+// older than REENCODE_BELOW_VERSION must be re-encoded (legacyOutputStale).
+// The source is probed in place through a presigned URL, so deciding costs a
+// few header reads, not a download. Content that another key already
+// re-encoded, or whose old output is still right, has its mapping restamped
+// so it is never checked again.
 func legacyOutputNeedsReencode(ctx context.Context, a pairArgs, source SourceObject, existing SourceMapping) (bool, error) {
 	dest := a.pair.Dest.Bucket
 	md, err := ReadMetadata(ctx, a.destClient, dest, existing.ContentID)
@@ -367,11 +372,11 @@ func legacyOutputNeedsReencode(ctx context.Context, a pairArgs, source SourceObj
 	if err != nil {
 		return false, err
 	}
-	if md == nil || legacyLayoutWrong(probe, md.Ladder) {
+	if legacyOutputStale(md, probe) {
 		return true, nil
 	}
 
-	a.logger.Info("legacy output layout is already correct; restamping", Fields{
+	a.logger.Info("legacy output is already correct; restamping", Fields{
 		"sourceKey": source.Key, "contentId": existing.ContentID, "width": probe.Width, "height": probe.Height,
 	})
 	md.EncoderVersion = Version
@@ -381,6 +386,35 @@ func legacyOutputNeedsReencode(ctx context.Context, a pairArgs, source SourceObj
 	return false, restampMapping(ctx, a, existing, Version)
 }
 
+// legacyOutputStale reports whether an older encoder's output differs from
+// what this one would publish:
+//   - before 0.2.0, every source was fitted into the ladder's landscape boxes,
+//     so sources of another display aspect (portrait, square, 4:3, rotated
+//     phone video) or with non-square pixels came out letterboxed;
+//   - before 0.3.0, HDR sources were encoded without tone mapping and play
+//     back flat and grey. This is judged from the stored output rather than
+//     its version, so an SDR library is never re-encoded for it, and a
+//     restamp can never hide an HDR output that still needs it.
+func legacyOutputStale(md *OutputMetadata, probe *ProbeResult) bool {
+	if md == nil {
+		return true
+	}
+	if versionBelow(md.EncoderVersion, "0.2.0") && legacyLayoutWrong(probe, md.Ladder) {
+		return true
+	}
+	return probe.ToneMappable() && !md.ToneMapped
+}
+
+// sourceMetadata is metadata.json's description of a probed source.
+func sourceMetadata(p *ProbeResult) MetadataSource {
+	return MetadataSource{
+		Width: p.Width, Height: p.Height, DurationSeconds: p.DurationSeconds,
+		BitrateKbps: p.BitrateKbps, FrameRate: p.FrameRate,
+		ColorTransfer: p.ColorTransfer, ColorPrimaries: p.ColorPrimaries,
+		HDR: p.IsHDR(), DolbyVisionProfile: p.DolbyVisionProfile,
+	}
+}
+
 func restampMapping(ctx context.Context, a pairArgs, m SourceMapping, version string) error {
 	m.EncoderVersion = version
 	return WriteMapping(ctx, a.destClient, a.pair.Dest.Bucket, m)
@@ -388,8 +422,7 @@ func restampMapping(ctx context.Context, a pairArgs, m SourceMapping, version st
 
 func writeFailureTombstone(ctx context.Context, a pairArgs, source SourceObject, cause error) {
 	attempts := 1
-	if prev, err := ReadTombstone(ctx, a.destClient, a.pair.Dest.Bucket, source.Key); err == nil && prev != nil &&
-		prev.SourceEtag == source.ETag && prev.SourceSize == source.Size {
+	if prev, err := ReadTombstone(ctx, a.destClient, a.pair.Dest.Bucket, source.Key); err == nil && prev.sameAttempt(source.ETag, source.Size) {
 		attempts = prev.Attempts + 1
 	}
 	t := ErrorTombstone{

@@ -100,6 +100,9 @@ type SceneOptions struct {
 	// Crop is the AUTO_CROP box the output was encoded with, if any, so the
 	// thumbnails show the same picture as the video.
 	Crop *CropBox
+	// ToneMap is the HDR→SDR chain the renditions were encoded with, if any
+	// (OutputMetadata.SceneToneMap), so thumbnails match playback.
+	ToneMap string
 }
 
 // AnalyzeScenes runs detection over a local source and writes thumbnails into
@@ -158,7 +161,7 @@ func AnalyzeScenes(ctx context.Context, opts SceneOptions) (*SceneAnalysis, erro
 	points := sceneThumbnailPoints(analysis, opts.ThumbnailThreshold, maxSceneThumbnails)
 	sourceDir := filepath.Join(opts.OutputDir, "scene-source")
 	defer os.RemoveAll(sourceDir)
-	written, err := extractSceneThumbnails(ctx, opts.Input, sourceDir, points, opts.Crop)
+	written, err := extractSceneThumbnails(ctx, opts.Input, sourceDir, points, opts.Crop, opts.ToneMap)
 	if err != nil {
 		return nil, err
 	}
@@ -364,7 +367,7 @@ func SceneThumbnailName(ms int64) string {
 // extractSceneThumbnails writes one JPEG per point into dir, a few at a time.
 // A point that yields no frame (for example past the last frame) is skipped;
 // only cancellation fails the whole analysis.
-func extractSceneThumbnails(ctx context.Context, input, dir string, points []int64, crop *CropBox) (map[int64]bool, error) {
+func extractSceneThumbnails(ctx context.Context, input, dir string, points []int64, crop *CropBox, toneMap string) (map[int64]bool, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -379,7 +382,7 @@ func extractSceneThumbnails(ctx context.Context, input, dir string, points []int
 			defer wg.Done()
 			for us := range work {
 				out := filepath.Join(dir, fmt.Sprintf("%d.jpg", us))
-				err := extractFrameJPEG(ctx, input, us, out, sceneAnalysisShortEdge, 5, crop)
+				err := extractFrameJPEG(ctx, input, us, out, sceneAnalysisShortEdge, 5, crop, toneMap)
 				mu.Lock()
 				switch {
 				case err == nil:
@@ -417,10 +420,11 @@ func extractSceneThumbnails(ctx context.Context, input, dir string, points []int
 var errNoFrame = errors.New("no frame at this point")
 
 // extractFrameJPEG writes the first frame at or after us (microseconds) as a JPEG scaled to
-// shortEdge (0 keeps the full size), cropped first when crop is set. Input
-// seeking with accurate seek decodes from the preceding keyframe, so this is
-// frame-exact.
-func extractFrameJPEG(ctx context.Context, input string, us int64, out string, shortEdge int, quality int, crop *CropBox) error {
+// shortEdge (0 keeps the full size), cropped first when crop is set and
+// tone-mapped last (after the downscale, where it is cheap) when toneMap is
+// set. Input seeking with accurate seek decodes from the preceding keyframe,
+// so this is frame-exact.
+func extractFrameJPEG(ctx context.Context, input string, us int64, out string, shortEdge int, quality int, crop *CropBox, toneMap string) error {
 	ms := us / 1000
 	args := []string{"-hide_banner", "-loglevel", "error", "-y",
 		"-ss", strconv.FormatFloat(float64(us)/1e6, 'f', 6, 64), "-i", input,
@@ -431,6 +435,9 @@ func extractFrameJPEG(ctx context.Context, input string, us int64, out string, s
 	}
 	if shortEdge > 0 {
 		filters = append(filters, shortEdgeScale(shortEdge))
+	}
+	if toneMap != "" {
+		filters = append(filters, toneMap)
 	}
 	if len(filters) > 0 {
 		args = append(args, "-vf", strings.Join(filters, ","))
