@@ -168,6 +168,33 @@ source's orientation, so a portrait video's renditions are portrait. Useful for 
 duration badge without touching the source file. Read it through `hlsRoot`'s
 directory rather than assembling the key from `contentId`.
 
+### Optional: HDR sources (`source.hdr`, `toneMapped`)
+
+Phones record HDR video by default (HLG, including Dolby Vision 8.4, or PQ/HDR10).
+The ladder is 8-bit SDR H.264, so the transcoder tone-maps an HDR source to
+BT.709 once, before the rungs are scaled, and tags every rendition BT.709. Scene
+thumbnails and frames show the same tone-mapped picture. The source file itself
+is untouched. `metadata.json` records what was found:
+
+```json
+"source": {
+  "width": 2160, "height": 3840, "frameRate": "60/1",
+  "colorTransfer": "arib-std-b67", "colorPrimaries": "bt2020",
+  "hdr": true, "dolbyVisionProfile": 8
+},
+"toneMapped": true
+```
+
+- `source.hdr` says the original is HDR: an app can show an "HDR" badge for the
+  original download. `toneMapped` says the renditions were converted to SDR.
+- Dolby Vision profile 5 (no compatible base layer) is HDR but is **not**
+  tone-mapped: it has `source.hdr` without `toneMapped`, and plays as before.
+- The fields are absent for SDR sources and for content encoded before 0.3.0.
+  `REENCODE_BELOW_VERSION=0.3.0` re-encodes only the HDR ones (PLAN.md).
+- `source.width`/`height` are the original's display size and `source.frameRate`
+  its rate, so "4K" (short edge ≥ 2160) and high-frame-rate badges for the
+  original can be read from here, whatever the top rendition is.
+
 ### Optional: black bars removed (`autoCrop`)
 
 With `AUTO_CROP=on` (Go worker), a video whose picture has black bars baked in

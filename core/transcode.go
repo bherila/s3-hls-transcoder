@@ -27,6 +27,12 @@ type TranscodeOptions struct {
 	// Crop, when set, encodes only this part of the decoded frame (AUTO_CROP);
 	// Ladder must already be sized for it (croppedLadder).
 	Crop *CropBox
+	// ToneMapTransfer, when HLG or PQ, converts the picture to SDR BT.709 once,
+	// before the ladder split, and tags the output BT.709 (see ToneMapFilter).
+	ToneMapTransfer string
+	// ConvertToYUV420 converts a source that is not 8-bit 4:2:0 (10-bit,
+	// 4:2:2) for H.264 Main before the split. Tone mapping does this itself.
+	ConvertToYUV420 bool
 }
 
 // TranscodeToHLS produces an HLS ABR ladder (fMP4/CMAF) under OutputDir:
@@ -90,7 +96,17 @@ func buildHLSArgs(opts TranscodeOptions) []string {
 	if opts.Crop != nil {
 		crop = opts.Crop.Filter() + ","
 	}
-	splitClause := fmt.Sprintf("[0:v]%ssplit=%d%s", crop, len(ladder), splitOutputs)
+	// Tone mapping follows the crop and resizes to the largest rung on the
+	// way, so the costly float conversion runs once at that size. Without it,
+	// a 10-bit or 4:2:2 picture is still converted to what H.264 Main takes.
+	toneMap := ""
+	topW, topH := largestRung(ladder)
+	if tm := ToneMapFilter(opts.ToneMapTransfer, topW, topH); tm != "" {
+		toneMap = tm + ","
+	} else if opts.ConvertToYUV420 {
+		toneMap = "format=yuv420p,"
+	}
+	splitClause := fmt.Sprintf("[0:v]%s%ssplit=%d%s", crop, toneMap, len(ladder), splitOutputs)
 	scaleClauses := ""
 	for i, rung := range ladder {
 		if i > 0 {
@@ -117,6 +133,10 @@ func buildHLSArgs(opts TranscodeOptions) []string {
 			fmt.Sprintf("-keyint_min:v:%d", i), strconv.Itoa(gopSize),
 			fmt.Sprintf("-sc_threshold:v:%d", i), "0",
 		)
+	}
+
+	if strings.HasPrefix(toneMap, "zscale") {
+		args = append(args, bt709OutputArgs...)
 	}
 
 	if opts.HasAudio {
@@ -158,6 +178,17 @@ func buildHLSArgs(opts TranscodeOptions) []string {
 		filepath.Join(opts.OutputDir, "%v", "index.m3u8"),
 	)
 	return args
+}
+
+// largestRung returns the size of the rung with the most pixels.
+func largestRung(ladder []LadderRung) (int, int) {
+	w, h := 0, 0
+	for _, r := range ladder {
+		if r.Width*r.Height > w*h {
+			w, h = r.Width, r.Height
+		}
+	}
+	return w, h
 }
 
 // newMediaTag returns a name for one encode's media objects: the encoder
