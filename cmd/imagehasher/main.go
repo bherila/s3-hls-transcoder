@@ -41,6 +41,17 @@ func main() {
 	for _, w := range cfg.Warnings {
 		logger.Warn("configuration warning", core.Fields{"warning": w})
 	}
+	// Border detection is on by default. Without ImageMagick every image would
+	// be recorded as unmeasurable, and not measured again once it is installed,
+	// so a default left on is turned off instead, and an explicit request fails.
+	if cfg.ImageBorderDetection && !core.ImageMagickAvailable() {
+		if os.Getenv("IMAGE_BORDER_DETECTION") == "true" {
+			os.Stderr.WriteString("config error: IMAGE_BORDER_DETECTION=true needs ImageMagick (convert, or IMAGEMAGICK_PATH)\n")
+			os.Exit(1)
+		}
+		logger.Warn("image border detection off: ImageMagick not found (install it, or set IMAGE_BORDER_DETECTION=false to silence this)", nil)
+		cfg.ImageBorderDetection = false
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

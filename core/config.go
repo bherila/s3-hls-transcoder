@@ -211,7 +211,7 @@ func LoadConfig(platform Platform) (*Config, error) {
 		MaxConcurrency:          int(maxConc),
 		ReencodeBelowVersion:    reencodeBelow,
 		SceneAnalysis:           os.Getenv("SCENE_ANALYSIS") == "true",
-		ImageBorderDetection:    os.Getenv("IMAGE_BORDER_DETECTION") == "true",
+		ImageBorderDetection:    os.Getenv("IMAGE_BORDER_DETECTION") != "false",
 		SceneThreshold:          sceneThreshold,
 		SceneThumbnailThreshold: sceneThumbnailThreshold,
 		SceneBackfill:           os.Getenv("SCENE_BACKFILL") == "true",

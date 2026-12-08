@@ -459,9 +459,12 @@ stays in your app. See the [repository README](../README.md#workers).
 
 ### Optional: solid borders (`border`)
 
-With `IMAGE_BORDER_DETECTION=true`, the worker also measures a flat-colour
-border around the picture (a screen capture of a letterboxed video, a photo
-matted in white, a picture pasted onto a canvas) and records it in the mapping:
+The worker also measures a flat-colour border around the picture (a screen capture of a letterboxed video, a photo
+matted in white, a picture pasted onto a canvas) and records it in the mapping.
+This is on by default; `IMAGE_BORDER_DETECTION=false` turns it off. It needs
+ImageMagick, which `Dockerfile.imagehasher` installs: without it, the default
+turns itself off with a warning at startup, and an explicit
+`IMAGE_BORDER_DETECTION=true` stops the worker instead.
 
 ```json
 "border": {
@@ -486,7 +489,8 @@ matted in white, a picture pasted onto a canvas) and records it in the mapping:
   sides (top and bottom, or left and right) in the same colour, and must end
   at a sharp edge. So a sky, a wall or a subject on a plain backdrop is left
   alone, and one-sided margins are not removed.
-- Turning it on also measures images hashed earlier, as the sweep meets them:
+- Turning it on (or upgrading to a version where it is on by default) also
+  measures images hashed earlier, as the sweep meets them:
   each is downloaded once more and its mapping rewritten with `border` added;
   `pdqHash` and `hashedAt` are kept. Mappings are rewritten again only when the
   source changes or `detectorVersion` is raised.

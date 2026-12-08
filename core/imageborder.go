@@ -90,6 +90,19 @@ var (
 
 var imageMagickCandidates = []string{"/usr/bin/convert", "/usr/local/bin/convert", "/usr/local/bin/magick", "/usr/bin/magick"}
 
+// ImageMagickAvailable reports whether the ImageMagick binary that border
+// detection runs (IMAGEMAGICK_PATH, a known location or `convert` on PATH)
+// exists.
+func ImageMagickAvailable() bool {
+	path := findImageMagick()
+	if filepath.IsAbs(path) || strings.ContainsRune(path, filepath.Separator) {
+		fi, err := os.Stat(path)
+		return err == nil && !fi.IsDir()
+	}
+	_, err := exec.LookPath(path)
+	return err == nil
+}
+
 func findImageMagick() string {
 	imageMagickOnce.Do(func() {
 		imageMagickPath = resolveBinary("IMAGEMAGICK_PATH", imageMagickCandidates, "convert")
