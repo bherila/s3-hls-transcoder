@@ -376,7 +376,7 @@ func TestProcessImageBorderCheckDownloadFailureIsNotAFailure(t *testing.T) {
 func TestLoadConfigImageBorderDetection(t *testing.T) {
 	t.Setenv("BUCKETS_CONFIG_FILE", "")
 	t.Setenv("BUCKETS_CONFIG", `[{"source":{"bucket":"src-a","endpoint":"https://r2.example.com"},"dest":{"bucket":"dest-a","endpoint":"https://r2.example.com"},"accessKeyId":"ak","secretAccessKey":"sk"}]`)
-	for env, want := range map[string]bool{"": false, "false": false, "true": true} {
+	for env, want := range map[string]bool{"": true, "false": false, "true": true} {
 		t.Setenv("IMAGE_BORDER_DETECTION", env)
 		cfg, err := LoadConfig(PlatformLocal)
 		if err != nil {
@@ -384,6 +384,33 @@ func TestLoadConfigImageBorderDetection(t *testing.T) {
 		}
 		if cfg.ImageBorderDetection != want {
 			t.Errorf("IMAGE_BORDER_DETECTION=%q gave %v", env, cfg.ImageBorderDetection)
+		}
+	}
+}
+
+func TestImageMagickAvailable(t *testing.T) {
+	_, onPath := exec.LookPath("convert")
+	if os.Getenv("REQUIRE_IMAGEMAGICK") == "" && onPath != nil {
+		t.Skip("ImageMagick not installed")
+	}
+	if !ImageMagickAvailable() {
+		t.Errorf("ImageMagick installed but not found (resolved %q)", findImageMagick())
+	}
+}
+
+func TestRunnable(t *testing.T) {
+	dir := t.TempDir()
+	plain := filepath.Join(dir, "convert-plain")
+	exe := filepath.Join(dir, "convert-exe")
+	if err := os.WriteFile(plain, []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]bool{exe: true, plain: false, dir: false, filepath.Join(dir, "missing"): false, "no-such-binary-anywhere": false} {
+		if got := runnable(path); got != want {
+			t.Errorf("runnable(%q) = %v, want %v", path, got, want)
 		}
 	}
 }

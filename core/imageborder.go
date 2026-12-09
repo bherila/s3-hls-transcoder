@@ -90,6 +90,18 @@ var (
 
 var imageMagickCandidates = []string{"/usr/bin/convert", "/usr/local/bin/convert", "/usr/local/bin/magick", "/usr/bin/magick"}
 
+// ImageMagickAvailable reports whether the ImageMagick binary that border
+// detection runs (IMAGEMAGICK_PATH, a known location or `convert` on PATH)
+// exists and can be executed.
+func ImageMagickAvailable() bool { return runnable(findImageMagick()) }
+
+// runnable reports whether path names an executable file. A bare name is
+// looked up on PATH; a path is checked as it is, execute permission included.
+func runnable(path string) bool {
+	_, err := exec.LookPath(path)
+	return err == nil
+}
+
 func findImageMagick() string {
 	imageMagickOnce.Do(func() {
 		imageMagickPath = resolveBinary("IMAGEMAGICK_PATH", imageMagickCandidates, "convert")
