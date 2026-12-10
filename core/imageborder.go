@@ -81,6 +81,21 @@ type ImageBorder struct {
 	// Error says why the image could not be measured. A measurement that
 	// failed is not retried until the detector version changes.
 	Error string `json:"error,omitempty"`
+	// PDQHash/Quality are the PDQ hash of the picture inside the border
+	// (Crop), hashed as the mapping's own pdqHash is, so that a bordered
+	// image matches the same picture without its border. Set only with a
+	// Crop.
+	PDQHash string `json:"pdqHash,omitempty"`
+	Quality *int   `json:"quality,omitempty"`
+	// PDQError says why the picture inside the border could not be hashed.
+	// Like Error, it is not retried until the detector version changes.
+	PDQError string `json:"pdqError,omitempty"`
+}
+
+// needsPDQ reports whether a measurement has a crop whose picture has not
+// been hashed yet (nor failed to be).
+func (b *ImageBorder) needsPDQ() bool {
+	return b.Crop != nil && b.PDQHash == "" && b.PDQError == ""
 }
 
 var (
@@ -367,4 +382,62 @@ func scaleBorderCrop(box *CropBox, w, h, width, height int) *CropBox {
 		return nil
 	}
 	return out
+}
+
+// imageOrientationUndo is, for each ImageMagick orientation, the operation
+// that turns the upright (-auto-orient) image back into the orientation its
+// file stores.
+var imageOrientationUndo = map[string][]string{
+	"TopRight":    {"-flop"},
+	"BottomRight": {"-rotate", "180"},
+	"BottomLeft":  {"-flip"},
+	"LeftTop":     {"-transpose"},
+	"RightTop":    {"-rotate", "270"},
+	"RightBottom": {"-transverse"},
+	"LeftBottom":  {"-rotate", "90"},
+}
+
+// CropImageBorder writes the picture inside a measured border to a PNM file
+// in workDir and returns its path. The image itself is not changed.
+//
+// The crop is cut from the upright image, the frame the border was measured
+// in, and then turned back to the orientation the file stores: the PDQ tool
+// decodes without applying EXIF orientation, so only then is the picture's
+// hash comparable with pdqHash. PNM is what the PDQ tool decodes every image
+// through (ImageMagick to PNM), so nothing else differs either.
+func CropImageBorder(ctx context.Context, input, workDir string, border *ImageBorder) (string, error) {
+	if border == nil || border.Crop == nil {
+		return "", fmt.Errorf("no border to crop")
+	}
+	var stderr bytes.Buffer
+	orient := exec.CommandContext(ctx, findImageMagick(), "-ping", input+"[0]", "-format", "%[orientation]", "info:")
+	orient.Stderr = &stderr
+	orientation, err := orient.Output()
+	if err != nil {
+		return "", fmt.Errorf("imagemagick orientation failed: %w\nstderr: %s", err, tail(stderr.String(), 1000))
+	}
+
+	sizePath := filepath.Join(workDir, "border-picture-size.txt")
+	defer os.Remove(sizePath)
+	out := filepath.Join(workDir, "border-picture.pnm")
+	c := border.Crop
+	args := []string{input + "[0]", "-auto-orient", "-strip",
+		"-format", "%w %h", "-write", "info:" + sizePath,
+		"-crop", fmt.Sprintf("%dx%d+%d+%d", c.Width, c.Height, c.X, c.Y), "+repage"}
+	args = append(args, imageOrientationUndo[strings.TrimSpace(string(orientation))]...)
+	stderr.Reset()
+	cmd := exec.CommandContext(ctx, findImageMagick(), append(args, "pnm:"+out)...)
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		os.Remove(out)
+		return "", fmt.Errorf("imagemagick crop failed: %w\nstderr: %s", err, tail(stderr.String(), 1000))
+	}
+	// The crop is in the measured frame's pixels: refuse any other frame.
+	size, _ := os.ReadFile(sizePath)
+	var width, height int
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(size)), "%d %d", &width, &height); err != nil || width != border.Width || height != border.Height {
+		os.Remove(out)
+		return "", fmt.Errorf("upright image is %q, not the measured %dx%d", strings.TrimSpace(string(size)), border.Width, border.Height)
+	}
+	return out, nil
 }

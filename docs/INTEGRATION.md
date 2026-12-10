@@ -471,7 +471,9 @@ turns itself off with a warning at startup, and an explicit
   "detectorVersion": 1,
   "width": 1920,
   "height": 1080,
-  "crop": { "x": 0, "y": 138, "width": 1920, "height": 804 }
+  "crop": { "x": 0, "y": 138, "width": 1920, "height": 804 },
+  "pdqHash": "f8f8f0f0e0e0c0c08080000011112222333344445555666677778888999900aa",
+  "quality": 100
 }
 ```
 
@@ -482,6 +484,14 @@ turns itself off with a warning at startup, and an explicit
   the crop's aspect ratio and offset it by `x`,`y` (scaled from
   `width`×`height` to the size you draw it at), or crop when you make a
   thumbnail. Keep the original for downloads.
+- `pdqHash` and `quality` (inside `border`) are the PDQ hash of the picture
+  inside the border, the `crop`, hashed exactly as the top-level `pdqHash` is
+  (in the orientation the file stores, as the PDQ tool decodes it). A
+  letterboxed screen capture hashes differently from the same picture without
+  its bars; compare this hash too to find it. Present only when `crop` is set
+  (a `crop` without either field is from an earlier version, not yet reached
+  again by the sweep). `pdqError` instead means the cropped picture could not be hashed; the
+  image's own hash is unaffected.
 - **Absent** means the image was not measured (detection off, or hashed before
   it was turned on and not yet reached). `error` (with `crop: null`) means it
   could not be decoded for measuring; its hash is unaffected.
@@ -492,8 +502,11 @@ turns itself off with a warning at startup, and an explicit
 - Turning it on (or upgrading to a version where it is on by default) also
   measures images hashed earlier, as the sweep meets them:
   each is downloaded once more and its mapping rewritten with `border` added;
-  `pdqHash` and `hashedAt` are kept. Mappings are rewritten again only when the
-  source changes or `detectorVersion` is raised.
+  `pdqHash` and `hashedAt` are kept. Likewise, upgrading to a version that
+  hashes the picture inside a border downloads once more only the images
+  already measured with a `crop`, to add `border.pdqHash`. Mappings are
+  rewritten again only when the source changes or `detectorVersion` is raised;
+  a recorded `error` or `pdqError` is not retried before then.
 
 ## 7. Scene analysis and frame extraction
 

@@ -46,8 +46,15 @@ type ImageMapping struct {
 }
 
 // borderCurrent reports whether a mapping already carries a measurement by
-// the current border detector.
+// the current border detector, and, when it found a border, the hash of the
+// picture inside it.
 func (m *ImageMapping) borderCurrent() bool {
+	return m.borderMeasured() && !m.Border.needsPDQ()
+}
+
+// borderMeasured reports whether the current border detector has measured
+// the mapping's image (its picture may still need hashing).
+func (m *ImageMapping) borderMeasured() bool {
 	return m != nil && m.Border != nil && m.Border.DetectorVersion >= ImageBorderDetectorVersion
 }
 
@@ -165,8 +172,8 @@ func processImage(ctx context.Context, a pairArgs, source SourceObject) (process
 		return 0, err
 	}
 	// With IMAGE_BORDER_DETECTION, a hashed image not yet measured by the
-	// current border detector is downloaded again and only measured: its
-	// hash is kept as it is.
+	// current border detector, or whose border's picture is not yet hashed,
+	// is downloaded again and only measured: its own hash is kept as it is.
 	measureOnly := false
 	if IsCachedImageMapping(existing, source.ETag, source.Size) {
 		if !a.cfg.ImageBorderDetection || existing.borderCurrent() {
@@ -223,7 +230,15 @@ func processImage(ctx context.Context, a pairArgs, source SourceObject) (process
 			return outcomeCached, nil
 		}
 		m := *existing
-		if m.Border, err = measureImageBorder(ctx, a, localSource, tempDir, source.Key); err != nil {
+		if existing.borderMeasured() {
+			// Measured already, before the picture inside a border was
+			// hashed: keep the measurement and hash its picture.
+			border := *existing.Border
+			m.Border = &border
+		} else if m.Border, err = measureImageBorder(ctx, a, localSource, tempDir, source.Key); err != nil {
+			return 0, err
+		}
+		if err := hashBorderPicture(ctx, a, localSource, tempDir, source.Key, m.Border); err != nil {
 			return 0, err
 		}
 		if err := WriteImageMapping(ctx, a.destClient, dest, m); err != nil {
@@ -239,10 +254,13 @@ func processImage(ctx context.Context, a pairArgs, source SourceObject) (process
 	}
 	a.logger.Info("hashed image", Fields{"sourceKey": source.Key, "quality": result.Quality})
 
-	// 5. Border (IMAGE_BORDER_DETECTION).
+	// 5. Border (IMAGE_BORDER_DETECTION), and the hash of the picture inside it.
 	var border *ImageBorder
 	if a.cfg.ImageBorderDetection {
 		if border, err = measureImageBorder(ctx, a, localSource, tempDir, source.Key); err != nil {
+			return 0, err
+		}
+		if err := hashBorderPicture(ctx, a, localSource, tempDir, source.Key, border); err != nil {
 			return 0, err
 		}
 	}
@@ -281,4 +299,32 @@ func measureImageBorder(ctx context.Context, a pairArgs, localSource, workDir, s
 	}
 	a.logger.Info("measured image border", Fields{"sourceKey": sourceKey, "crop": border.Crop})
 	return border, nil
+}
+
+// hashBorderPicture records the PDQ hash of the picture inside a measured
+// border, which lets a letterboxed or matted copy match the picture without
+// its border. Like the measurement, a picture that cannot be hashed gets the
+// error recorded instead, so it is not downloaded again on every sweep and
+// never fails the source. Only cancellation is returned as an error.
+func hashBorderPicture(ctx context.Context, a pairArgs, localSource, workDir, sourceKey string, border *ImageBorder) error {
+	if border == nil || border.Crop == nil {
+		return nil
+	}
+	picture, err := CropImageBorder(ctx, localSource, workDir, border)
+	var result PDQResult
+	if err == nil {
+		defer os.Remove(picture)
+		result, err = ComputePDQ(ctx, picture)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		a.logger.Warn("hashing the picture inside an image border failed", Fields{"sourceKey": sourceKey, "error": err.Error()})
+		border.PDQHash, border.Quality, border.PDQError = "", nil, tail(err.Error(), 300)
+		return nil
+	}
+	border.PDQHash, border.Quality, border.PDQError = result.Hash, &result.Quality, ""
+	a.logger.Info("hashed the picture inside an image border", Fields{"sourceKey": sourceKey, "quality": result.Quality})
+	return nil
 }
