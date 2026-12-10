@@ -15,11 +15,11 @@ A single package or test: `go test ./core -run TestScheduler -race`.
 
 Some tests need external binaries and skip when they are missing, unless the matching `REQUIRE_*` variable is set (CI sets both so a missing binary is a failure, not a silent skip):
 
-| Tests                                         | Binary        | Variable              |
-| --------------------------------------------- | ------------- | --------------------- |
-| `core/ffmpeg_test.go`, frame/scene tests      | `ffmpeg`      | `REQUIRE_FFMPEG`      |
-| `core/imageborder_test.go`                    | `ImageMagick` | `REQUIRE_IMAGEMAGICK` |
-| `core/pdq_test.go` (uses a fake hasher on PATH) | none          |                       |
+| Tests                                               | Binary        | Variable              |
+| --------------------------------------------------- | ------------- | --------------------- |
+| `core/ffmpeg_test.go`, frame/scene tests            | `ffmpeg`      | `REQUIRE_FFMPEG`      |
+| `core/imageborder_test.go` (with a fake PDQ hasher) | `ImageMagick` | `REQUIRE_IMAGEMAGICK` |
+| `core/pdq_test.go` (uses a fake hasher on PATH)     | none          |                       |
 
 ## What is covered
 
@@ -30,7 +30,7 @@ All tests live in `core/` next to the code. No live buckets are used: S3 behavio
 - **Scheduling** (`scheduler_test.go`): round-robin order, independent tenant credentials and bucket routing, shared deadlines, fresh-cron tenant rotation, durable progress beyond cached or interrupted sources, deleted cursor keys, wrap/ETag changes, cancellation retries, lock and scan failure isolation, and stalled coordinator reads or progress writes.
 - **Scanning, mappings, content IDs, exclusion markers, cleanup/refcounting, reference index**: `scanner_test.go`, `contentid_test.go`, `exclude_test.go`, `cleanup_test.go`, `refs_test.go`.
 - **ffmpeg pipeline**: real one- and multi-rendition transcodes validated against the published tree, ladder selection, fingerprints, scene analysis, frame grabbing (`ffmpeg_test.go`, `ladder_test.go`, `hlstree_test.go`, `fingerprint*_test.go`, `scenes_test.go`, `framegrabber_test.go`).
-- **Images**: PDQ hashing, border detection and autocrop, including images that carry comments (`image_test.go`, `pdq_test.go`, `imageborder_test.go`, `autocrop*_test.go`).
+- **Images**: PDQ hashing, border detection and the hash of the picture inside a border, and autocrop, including images that carry comments (`image_test.go`, `pdq_test.go`, `imageborder_test.go`, `autocrop*_test.go`).
 - **Trigger loop**: one-shot, poll, and wake modes (`serve_test.go`).
 
 ## Adding new tests

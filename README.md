@@ -31,7 +31,8 @@ wake on Redis or an HTTP endpoint — see `core.Serve` and
   decisioning stays in the consuming app. Requires the `pdq-photo-hasher` binary
   on `PATH` (or `PDQ_HASHER_PATH`); see [`Dockerfile.imagehasher`](./Dockerfile.imagehasher).
   It also records each image's flat-colour border (`border`), decoded with
-  ImageMagick (in the image); `IMAGE_BORDER_DETECTION=false` turns that off. See
+  ImageMagick (in the image), with a second PDQ hash of the picture inside it
+  (`border.pdqHash`); `IMAGE_BORDER_DETECTION=false` turns that off. See
   [docs/INTEGRATION.md §6](./docs/INTEGRATION.md#6-images-cmdimagehasher).
 
 For a single resource-limited Go worker serving independent bucket pairs, see

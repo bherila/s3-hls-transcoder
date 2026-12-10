@@ -303,7 +303,7 @@ func readImageMappingT(t *testing.T, a pairArgs, key string) *ImageMapping {
 }
 
 func TestProcessImageMeasuresHashedImagesKeepingTheirHash(t *testing.T) {
-	requireImageMagick(t)
+	fakePDQHasher(t, "")
 	path := filepath.Join(t.TempDir(), "cap.jpg")
 	writeImage(t, testCanvas(640, 360, black).drawNoise(CropBox{0, 44, 640, 272}, 1), path)
 	body, _ := os.ReadFile(path)
@@ -319,6 +319,9 @@ func TestProcessImageMeasuresHashedImagesKeepingTheirHash(t *testing.T) {
 	}
 	if after.PDQHash != before.PDQHash || after.HashedAt != before.HashedAt || after.HasherVersion != before.HasherVersion {
 		t.Errorf("hash fields changed: %+v", after)
+	}
+	if after.Border.PDQHash == "" || after.Border.PDQError != "" {
+		t.Errorf("picture inside the border not hashed: %+v", after.Border)
 	}
 
 	// Measured now: the next sweep is a cache hit.
@@ -412,5 +415,260 @@ func TestRunnable(t *testing.T) {
 		if got := runnable(path); got != want {
 			t.Errorf("runnable(%q) = %v, want %v", path, got, want)
 		}
+	}
+}
+
+// fakePDQHasher points ComputePDQ at a script standing in for the PDQ tool:
+// its "hash" is the SHA-256 of the pixels ImageMagick decodes (without EXIF
+// orientation, as the PDQ tool decodes), with quality 77, so only identical
+// pictures hash alike. It fails on any path containing failOn, if set.
+func fakePDQHasher(t *testing.T, failOn string) {
+	t.Helper()
+	requireImageMagick(t)
+	sum, err := exec.LookPath("sha256sum")
+	if err != nil {
+		t.Skip("sha256sum not found")
+	}
+	fail := ""
+	if failOn != "" {
+		fail = fmt.Sprintf("case \"$1\" in *%s*) echo 'cannot decode' >&2; exit 1;; esac\n", failOn)
+	}
+	script := filepath.Join(t.TempDir(), "pdq-photo-hasher")
+	body := fmt.Sprintf("#!/bin/sh\nset -e\n%spx=$(mktemp)\ntrap 'rm -f \"$px\"' EXIT\n%q \"$1[0]\" -depth 8 rgb:\"$px\"\nh=$(%q < \"$px\" | cut -c1-64)\necho \"$h,77,$1\"\n",
+		fail, findImageMagick(), sum)
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	findPDQHasher() // settle the lookup before replacing its answer
+	prev := pdqHasherPath
+	pdqHasherPath = script
+	t.Cleanup(func() { pdqHasherPath = prev })
+}
+
+func fakePDQ(t *testing.T, path string) string {
+	t.Helper()
+	res, err := ComputePDQ(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res.Hash
+}
+
+// rgbPixels decodes an image file as ImageMagick does by default (no EXIF
+// orientation), after any extra operations.
+func rgbPixels(t *testing.T, path string, ops ...string) []byte {
+	t.Helper()
+	args := append(append([]string{path + "[0]"}, ops...), "-depth", "8", "rgb:-")
+	out, err := exec.Command(findImageMagick(), args...).Output()
+	if err != nil {
+		t.Fatalf("decoding %s: %v", path, err)
+	}
+	return out
+}
+
+func TestCropImageBorder(t *testing.T) {
+	requireImageMagick(t)
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	letterbox := filepath.Join(dir, "letterbox.png")
+	writeImage(t, testCanvas(640, 360, black).drawNoise(CropBox{0, 44, 640, 272}, 1), letterbox)
+	picture := filepath.Join(dir, "picture.png")
+	writeImage(t, testCanvas(640, 272, black).drawNoise(CropBox{0, 0, 640, 272}, 1), picture)
+	got, err := CropImageBorder(ctx, letterbox, t.TempDir(), &ImageBorder{Width: 640, Height: 360, Crop: &CropBox{0, 44, 640, 272}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(rgbPixels(t, got), rgbPixels(t, picture)) {
+		t.Error("cropped picture differs from the picture without its border")
+	}
+
+	// Measured upright (640x360, bars top and bottom), cut back out in the
+	// sideways frame the file stores and the PDQ tool decodes.
+	rotated := filepath.Join(dir, "rotated.jpg")
+	writeImage(t, testCanvas(360, 640, black).drawNoise(CropBox{44, 0, 272, 640}, 15), rotated, "-quality", "90")
+	withExifOrientation(t, rotated, 6)
+	got, err = CropImageBorder(ctx, rotated, t.TempDir(), &ImageBorder{Width: 640, Height: 360, Crop: &CropBox{0, 44, 640, 272}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(rgbPixels(t, got), rgbPixels(t, rotated, "-crop", "272x640+44+0", "+repage")) {
+		t.Error("crop of an EXIF-rotated image is not the stored picture without its bars")
+	}
+
+	// A crop measured on another frame of pixels is refused.
+	if _, err := CropImageBorder(ctx, letterbox, t.TempDir(), &ImageBorder{Width: 360, Height: 640, Crop: &CropBox{44, 0, 272, 640}}); err == nil {
+		t.Error("a crop for another image size was accepted")
+	}
+	if _, err := CropImageBorder(ctx, letterbox, t.TempDir(), &ImageBorder{Width: 640, Height: 360}); err == nil {
+		t.Error("cropping without a crop was accepted")
+	}
+	if _, err := CropImageBorder(ctx, filepath.Join(dir, "missing.png"), t.TempDir(), &ImageBorder{Width: 640, Height: 360, Crop: &CropBox{0, 44, 640, 272}}); err == nil {
+		t.Error("an unreadable image must be an error")
+	}
+}
+
+// newImageFixture is imageBorderFixture with no mapping yet: the image is
+// hashed from scratch.
+func newImageFixture(t *testing.T, img *rgbImage) (*cleanupS3Fake, pairArgs, SourceObject) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "cap.png")
+	writeImage(t, img, path)
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake, a, source, _ := imageBorderFixture(t, body, nil)
+	fake.mu.Lock()
+	delete(fake.objects, "dest/"+ImageMappingKey(source.Key))
+	fake.mu.Unlock()
+	return fake, a, source
+}
+
+func TestProcessImageHashesPictureInsideBorder(t *testing.T) {
+	fakePDQHasher(t, "")
+	_, a, source := newImageFixture(t, testCanvas(640, 360, black).drawNoise(CropBox{0, 44, 640, 272}, 1))
+	picture := filepath.Join(t.TempDir(), "picture.png")
+	writeImage(t, testCanvas(640, 272, black).drawNoise(CropBox{0, 0, 640, 272}, 1), picture)
+
+	if outcome, err := processImage(context.Background(), a, source); err != nil || outcome != outcomeTranscoded {
+		t.Fatalf("outcome %v, err %v", outcome, err)
+	}
+	m := readImageMappingT(t, a, source.Key)
+	b := m.Border
+	if b == nil || !reflect.DeepEqual(b.Crop, &CropBox{0, 44, 640, 272}) {
+		t.Fatalf("border = %+v", b)
+	}
+	if want := fakePDQ(t, picture); b.PDQHash != want || b.Quality == nil || *b.Quality != 77 || b.PDQError != "" {
+		t.Errorf("border hash %q quality %v error %q, want the picture's hash %q", b.PDQHash, b.Quality, b.PDQError, want)
+	}
+	if m.PDQHash == "" || m.PDQHash == b.PDQHash {
+		t.Errorf("image hash %q must be of the whole image", m.PDQHash)
+	}
+}
+
+func TestProcessImageNoBorderHasNoPictureHash(t *testing.T) {
+	fakePDQHasher(t, "")
+	fake, a, source := newImageFixture(t, testCanvas(400, 300, black).drawNoise(CropBox{0, 0, 400, 300}, 8))
+	if outcome, err := processImage(context.Background(), a, source); err != nil || outcome != outcomeTranscoded {
+		t.Fatalf("outcome %v, err %v", outcome, err)
+	}
+	m := readImageMappingT(t, a, source.Key)
+	if m.Border == nil || m.Border.Crop != nil || m.Border.PDQHash != "" || m.Border.Quality != nil || m.Border.PDQError != "" {
+		t.Fatalf("border = %+v", m.Border)
+	}
+	fake.mu.Lock()
+	raw := string(fake.objects["dest/"+ImageMappingKey(source.Key)])
+	fake.mu.Unlock()
+	if strings.Count(raw, `"pdqHash"`) != 1 || strings.Contains(raw, `"quality":null`) {
+		t.Errorf("mapping without a border carries a picture hash: %s", raw)
+	}
+	if outcome, err := processImage(context.Background(), a, source); err != nil || outcome != outcomeCached {
+		t.Errorf("second pass: outcome %v, err %v", outcome, err)
+	}
+}
+
+func TestProcessImageBackfillsPictureHash(t *testing.T) {
+	fakePDQHasher(t, "")
+	path := filepath.Join(t.TempDir(), "cap.png")
+	writeImage(t, testCanvas(640, 360, black).drawNoise(CropBox{0, 44, 640, 272}, 1), path)
+	body, _ := os.ReadFile(path)
+	picture := filepath.Join(t.TempDir(), "picture.png")
+	writeImage(t, testCanvas(640, 272, black).drawNoise(CropBox{0, 0, 640, 272}, 1), picture)
+
+	// Measured by this detector before pictures were hashed: downloaded once
+	// more, its measurement kept and its picture hashed.
+	measured := &ImageBorder{DetectorVersion: ImageBorderDetectorVersion, Width: 640, Height: 360, Crop: &CropBox{0, 44, 640, 272}}
+	_, a, source, before := imageBorderFixture(t, body, measured)
+	if outcome, err := processImage(context.Background(), a, source); err != nil || outcome != outcomeTranscoded {
+		t.Fatalf("outcome %v, err %v", outcome, err)
+	}
+	after := readImageMappingT(t, a, source.Key)
+	if after.Border.PDQHash != fakePDQ(t, picture) || !reflect.DeepEqual(after.Border.Crop, measured.Crop) {
+		t.Errorf("border = %+v", after.Border)
+	}
+	after.Border = before.Border
+	if !reflect.DeepEqual(*after, before) {
+		t.Errorf("image fields changed: %+v", after)
+	}
+	if outcome, err := processImage(context.Background(), a, source); err != nil || outcome != outcomeCached {
+		t.Errorf("second pass: outcome %v, err %v", outcome, err)
+	}
+
+	// Nothing to hash, or a failure already recorded: not downloaded again.
+	for name, border := range map[string]*ImageBorder{
+		"no border":           {DetectorVersion: ImageBorderDetectorVersion, Width: 640, Height: 360},
+		"unmeasurable":        {DetectorVersion: ImageBorderDetectorVersion, Error: "decode failed"},
+		"picture hash failed": {DetectorVersion: ImageBorderDetectorVersion, Width: 640, Height: 360, Crop: &CropBox{0, 44, 640, 272}, PDQError: "pdq hasher failed"},
+		"picture hashed":      {DetectorVersion: ImageBorderDetectorVersion, Width: 640, Height: 360, Crop: &CropBox{0, 44, 640, 272}, PDQHash: strings.Repeat("cd", 32)},
+	} {
+		fake, a, source, before := imageBorderFixture(t, body, border)
+		if outcome, err := processImage(context.Background(), a, source); err != nil || outcome != outcomeCached {
+			t.Errorf("%s: outcome %v, err %v", name, outcome, err)
+		}
+		if n := fake.getCount("src", source.Key); n != 0 {
+			t.Errorf("%s: downloaded %d times", name, n)
+		}
+		if m := readImageMappingT(t, a, source.Key); !reflect.DeepEqual(*m, before) {
+			t.Errorf("%s: mapping changed: %+v", name, m)
+		}
+	}
+}
+
+func TestProcessImageRecordsPictureHashFailure(t *testing.T) {
+	fakePDQHasher(t, "border-picture")
+	img := testCanvas(640, 360, black).drawNoise(CropBox{0, 44, 640, 272}, 1)
+
+	// Hashed from scratch: the image's own hash is kept.
+	_, a, source := newImageFixture(t, img)
+	if outcome, err := processImage(context.Background(), a, source); err != nil || outcome != outcomeTranscoded {
+		t.Fatalf("outcome %v, err %v: a picture-hash failure must not fail the image", outcome, err)
+	}
+	m := readImageMappingT(t, a, source.Key)
+	if m.PDQHash == "" || m.Border == nil || m.Border.Crop == nil || m.Border.PDQHash != "" || m.Border.Quality != nil || m.Border.PDQError == "" {
+		t.Fatalf("mapping = %+v, border = %+v: want the image hashed and the picture's failure recorded", m, m.Border)
+	}
+	if outcome, _ := processImage(context.Background(), a, source); outcome != outcomeCached {
+		t.Errorf("a recorded failure is retried every sweep (outcome %v)", outcome)
+	}
+
+	// Backfilled: recorded the same way.
+	path := filepath.Join(t.TempDir(), "cap.png")
+	writeImage(t, img, path)
+	body, _ := os.ReadFile(path)
+	_, a, source, before := imageBorderFixture(t, body, &ImageBorder{DetectorVersion: ImageBorderDetectorVersion, Width: 640, Height: 360, Crop: &CropBox{0, 44, 640, 272}})
+	if outcome, err := processImage(context.Background(), a, source); err != nil || outcome != outcomeTranscoded {
+		t.Fatalf("backfill: outcome %v, err %v", outcome, err)
+	}
+	after := readImageMappingT(t, a, source.Key)
+	if after.Border.PDQError == "" || after.PDQHash != before.PDQHash || after.HashedAt != before.HashedAt {
+		t.Errorf("backfill: mapping = %+v, border = %+v", after, after.Border)
+	}
+	if outcome, _ := processImage(context.Background(), a, source); outcome != outcomeCached {
+		t.Errorf("backfill: a recorded failure is retried every sweep (outcome %v)", outcome)
+	}
+}
+
+func TestImageMappingBorderCurrent(t *testing.T) {
+	crop := &CropBox{0, 10, 100, 80}
+	v := ImageBorderDetectorVersion
+	for name, c := range map[string]struct {
+		border *ImageBorder
+		want   bool
+	}{
+		"not measured":             {nil, false},
+		"older detector":           {&ImageBorder{DetectorVersion: v - 1}, false},
+		"no border":                {&ImageBorder{DetectorVersion: v}, true},
+		"unmeasurable":             {&ImageBorder{DetectorVersion: v, Error: "x"}, true},
+		"border, picture unhashed": {&ImageBorder{DetectorVersion: v, Crop: crop}, false},
+		"border, picture hashed":   {&ImageBorder{DetectorVersion: v, Crop: crop, PDQHash: strings.Repeat("ab", 32)}, true},
+		"border, hash failed":      {&ImageBorder{DetectorVersion: v, Crop: crop, PDQError: "x"}, true},
+	} {
+		if got := (&ImageMapping{Border: c.border}).borderCurrent(); got != c.want {
+			t.Errorf("%s: borderCurrent = %v, want %v", name, got, c.want)
+		}
+	}
+	if (*ImageMapping)(nil).borderCurrent() {
+		t.Error("nil mapping is current")
 	}
 }
