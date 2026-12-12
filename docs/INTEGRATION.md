@@ -132,15 +132,43 @@ GET <destination>/mappings/<source-key>.json
 }
 ```
 
-`hlsRoot` is a key in the destination bucket. Join it onto whatever public base
-URL serves that bucket:
+Resolve the upload from the caller's authorized records first. Supply the
+trusted source endpoint, bucket, exact key, unquoted ETag and byte size from
+that record. Use a trusted destination base URL without a trailing slash.
+This example assumes a public destination. For private playback, perform
+the same checks on the server before issuing any signed access.
 
 ```js
-const res = await fetch(`${DEST_PUBLIC_BASE}/mappings/${sourceKey}.json`);
-if (res.status === 404) return { state: "processing" };
-const mapping = await res.json();
-return { state: "ready", playbackUrl: `${DEST_PUBLIC_BASE}/${mapping.hlsRoot}` };
+async function playback(base, source) {
+  function objectPath(key) {
+    return key.split("/").map(part => {
+      // URL parsers normalize dot segments even when percent-encoded.
+      if (!part || part === "." || part === "..") throw new Error("Unsafe key");
+      return encodeURIComponent(part);
+    }).join("/");
+  }
+
+  const path = objectPath(source.key);
+  const res = await fetch(`${base}/mappings/${path}.json`, { redirect: "error" });
+  if (res.status === 404) return { state: "processing" };
+  if (!res.ok) throw new Error("Mapping lookup failed");
+  const mapping = await res.json();
+  if (mapping.sourceKey !== source.key ||
+      mapping.sourceBucket !== source.bucket ||
+      mapping.sourceEndpoint !== source.endpoint) {
+    throw new Error("Unexpected mapping");
+  }
+  if (!source.etag || !Number.isSafeInteger(source.size) ||
+      mapping.sourceEtag !== source.etag || mapping.sourceSize !== source.size) {
+    return { state: "processing" };
+  }
+  return { state: "ready", playbackUrl: `${base}/${objectPath(mapping.hlsRoot)}` };
+}
 ```
+
+Reject empty and dot segments at upload time when using this URL scheme.
+For legacy keys outside that policy, use an object store client that preserves
+literal key bytes and apply the same identity and version checks.
 
 Feed `playbackUrl` to hls.js, or to a `<video src>` directly on Safari and iOS,
 which play HLS natively.
