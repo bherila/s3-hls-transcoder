@@ -675,6 +675,18 @@ objects, because they do not have a video extension. Wake the worker with
 `POST /wake` on `FRAMEGRABBER_WAKE_HTTP_ADDR` (authenticated by
 `WAKE_HTTP_TOKEN`), or let it poll.
 
+Give only the trusted application write access to the request prefix. Authorize
+the content and enforce per-user quotas before writing a request. The worker
+cannot identify users from the source listing. The application owns cleanup of
+answered requests and retention rules for generated images and errors.
+
+Each run considers up to 64 source entries per pair, including malformed names
+and cached answers. The private destination object `.framegrabber.cursor.json`
+tracks the last attempted key under the worker lock. The next listing uses S3
+`StartAfter`. At the end of a sweep the cursor resets, so earlier additions and
+deferred work are eligible again. Schedule recurring runs to drain a backlog.
+Keep the cursor outside any public access policy.
+
 **Processing.** For each request whose frame does not exist yet, the worker:
 
 1. reads the master playlist (missing content is reported as an error, not

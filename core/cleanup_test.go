@@ -143,7 +143,7 @@ func (f *cleanupS3Fake) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		res := listBucketResult{Name: bucket, Prefix: prefix}
 		for k, body := range f.objects {
 			b, objKey, _ := strings.Cut(k, "/")
-			if b != bucket || !strings.HasPrefix(objKey, prefix) {
+			if b != bucket || !strings.HasPrefix(objKey, prefix) || objKey <= q.Get("start-after") {
 				continue
 			}
 			res.Contents = append(res.Contents, listContents{
