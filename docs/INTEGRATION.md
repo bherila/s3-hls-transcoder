@@ -397,11 +397,16 @@ live by mistake. The error appears in the worker's logs, and the next pass
 tries again. Grant the transcoder's source credentials list access to the
 exclude prefix as well as to the scanned prefix.
 
-**Where to put the prefix.** Anywhere in the source bucket outside the
-uploads works best. A prefix inside the scanned prefix (or with no
-`SOURCE_PREFIX` at all) is allowed, with a startup warning: markers end in
-`.json`, so they are never mistaken for videos, but every scan lists them. A
-prefix equal to the source prefix is rejected.
+**Protect the marker prefix.** Give only the trusted moderation application
+permission to create or delete markers. Limit uploader credentials and signed
+uploads to a separate prefix such as `videos/`. The worker cannot verify IAM
+policies. Startup rejects any overlap with a scanned prefix on the same bucket,
+including whole-bucket scans and other pairs. S3 compares raw key prefixes.
+
+Before migrating, pause cleanup, verify existing markers against trusted
+moderation records, and inventory the affected source keys and mappings.
+Move uploads under a dedicated prefix if necessary. Update marker keys and
+verify retained outputs before enabling cleanup again.
 
 ## 5. Serving the destination bucket
 
