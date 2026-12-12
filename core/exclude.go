@@ -56,12 +56,9 @@ func ListExcludedSources(ctx context.Context, client *s3.Client, bucket, prefix 
 	return excluded, nil
 }
 
-// validateExcludePrefixes rejects an exclude prefix equal to its pair's source
-// prefix, and returns a warning for one that lies inside the scanned prefix:
-// harmless, because markers end in .json and so are never treated as video or
-// image sources, but every scan and cleanup listing then pages through them.
+// Markers control withdrawal and cleanup. Keep them outside every upload
+// namespace on the same bucket, including scans by other pairs.
 func validateExcludePrefixes(pairs []BucketPair) ([]string, error) {
-	var warnings []string
 	for i, pair := range pairs {
 		exclude := pair.Source.ExcludePrefix
 		if exclude == "" {
@@ -71,10 +68,13 @@ func validateExcludePrefixes(pairs []BucketPair) ([]string, error) {
 			return nil, fmt.Errorf("configuration error: pairs[%d] source excludePrefix %q equals the source prefix %q; exclusion markers need a prefix of their own",
 				i, exclude, pair.Source.Prefix)
 		}
-		if strings.HasPrefix(exclude, pair.Source.Prefix) {
-			warnings = append(warnings, fmt.Sprintf("pairs[%d] source excludePrefix %q lies inside the scanned source prefix %q: markers are listed by every scan but never processed as sources (they end in .json)",
-				i, exclude, pair.Source.Prefix))
+		for j, other := range pairs {
+			source := other.Source
+			if sameBucketLocation(pair.Source, source) &&
+				(strings.HasPrefix(exclude, source.Prefix) || strings.HasPrefix(source.Prefix, exclude)) {
+				return nil, fmt.Errorf("configuration error: pairs[%d] excludePrefix %q overlaps pairs[%d] source prefix %q; use a separate application-only marker prefix", i, exclude, j, source.Prefix)
+			}
 		}
 	}
-	return warnings, nil
+	return nil, nil
 }

@@ -380,13 +380,25 @@ func TestExcludePrefixConfig(t *testing.T) {
 			}
 		}
 	})
-	t.Run("inside the scan prefix warns", func(t *testing.T) {
-		for _, sourcePrefix := range []string{"", "videos/"} {
-			single(t, sourcePrefix, "videos/excluded")
-			cfg, err := LoadConfig(PlatformLocal)
-			if err != nil || len(cfg.Warnings) != 1 || !strings.Contains(cfg.Warnings[0], "inside the scanned source prefix") {
-				t.Fatalf("source prefix %q: cfg=%+v err=%v", sourcePrefix, cfg, err)
+	t.Run("overlapping prefixes rejected", func(t *testing.T) {
+		for _, prefix := range []string{"", "vid", "videos/", "videos/excluded/uploads/"} {
+			single(t, prefix, "videos/excluded")
+			if _, err := LoadConfig(PlatformLocal); err == nil || !strings.Contains(err.Error(), "overlaps") {
+				t.Fatalf("source prefix %q: err=%v", prefix, err)
 			}
+		}
+	})
+	t.Run("other pairs sharing a bucket", func(t *testing.T) {
+		pairs := []BucketPair{
+			{Source: BucketConfig{Bucket: "src", Endpoint: "https://R2.example.com", Prefix: "videos/", ExcludePrefix: "markers/"}},
+			{Source: BucketConfig{Bucket: "src", Endpoint: "https://r2.example.com", Prefix: "markers/uploads/"}},
+		}
+		if _, err := validateExcludePrefixes(pairs); err == nil {
+			t.Fatal("cross-pair overlap accepted")
+		}
+		pairs[1].Source.Bucket = "other"
+		if _, err := validateExcludePrefixes(pairs); err != nil {
+			t.Fatal(err)
 		}
 	})
 	t.Run("equal to the source prefix is rejected", func(t *testing.T) {

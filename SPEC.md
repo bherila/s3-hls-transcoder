@@ -28,7 +28,7 @@ Off unless `SOURCE_EXCLUDE_PREFIX` (single-pair) or `source.excludePrefix` (mult
 - **Scan.** An excluded key is skipped before step 4.2.2.1: no mapping read, download, transcode, mapping, reverse-index entry, fingerprint, tombstone or scene analysis. It is counted as `excluded` in the run summary (a field present only when some pair configures an exclude prefix). A wake request (Redis or `POST /wake`) only starts a pass, so it is subject to the same check.
 - **Cleanup.** With `CLEANUP_DELETED_SOURCES=true`, excluded keys are removed from the live set (§6 step 1), so their mappings become orphans and go through the normal reference-counted GC. With cleanup off, an excluded source's existing mapping and output stay in place; it is just not processed again.
 - **Re-enabling.** Deleting the marker makes the key an ordinary source on the next pass: mapping cache check, then byte-hash dedup or a transcode.
-- **Validation.** An exclude prefix equal to the pair's (normalized) source prefix is rejected at startup. One that lies inside the scanned source prefix (including an empty source prefix) is accepted with a startup warning: markers end in `.json`, which is neither a video nor an image extension, so they are never processed as sources, but each scan pages through them. `dest.excludePrefix` is rejected.
+- **Validation.** Startup rejects marker prefixes overlapping any raw source prefix on the same bucket, including whole-bucket scans. Only trusted moderation services may write markers. `dest.excludePrefix` is rejected.
 - The image worker (`cmd/imagehasher`) applies the same markers to its image sources and image-mapping cleanup.
 
 ### 1.2 Destination bucket

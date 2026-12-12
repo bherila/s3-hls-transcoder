@@ -96,6 +96,8 @@ Use explicit per-bucket credentials for independent tenants to avoid accidental
 fallback to another tenant's token. Grant source reads only and the required
 output reads/writes/deletes. Keep the JSON file out of git and mount it read-only.
 
+Only the trusted application may write markers. Restrict uploaders to disjoint prefixes across all pairs sharing a bucket. Whole-bucket scans cannot share a bucket with markers.
+
 `source.excludePrefix` is optional and set per pair. It names the prefix in that
 pair's source bucket where its app writes exclusion markers
 (`<excludePrefix><sourceKey>.json`) for uploads that must stay in the bucket but
