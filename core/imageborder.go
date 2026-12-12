@@ -409,6 +409,12 @@ func CropImageBorder(ctx context.Context, input, workDir string, border *ImageBo
 	if border == nil || border.Crop == nil {
 		return "", fmt.Errorf("no border to crop")
 	}
+	// The optional second hash must not decode a full-resolution image
+	// beyond the worker budget, even if only a small part will be kept.
+	const maxPixels = 32_000_000
+	if border.Width <= 0 || border.Height <= 0 || border.Width > maxPixels/border.Height {
+		return "", fmt.Errorf("border picture exceeds the pixel budget")
+	}
 	var orientation bytes.Buffer
 	if _, err := runAnalysis(ctx, findImageMagick(), []string{"-ping", input + "[0]", "-format", "%[orientation]", "info:"}, &orientation, 1024); err != nil {
 		return "", fmt.Errorf("imagemagick orientation failed: %w", err)
@@ -417,7 +423,8 @@ func CropImageBorder(ctx context.Context, input, workDir string, border *ImageBo
 	defer os.Remove(sizePath)
 	out := filepath.Join(workDir, "border-picture.pnm")
 	c := border.Crop
-	args := []string{input + "[0]", "-auto-orient", "-strip",
+	args := []string{"-limit", "memory", "256MiB", "-limit", "map", "256MiB", "-limit", "disk", "512MiB",
+		input + "[0]", "-auto-orient", "-strip",
 		"-format", "%w %h", "-write", "info:" + sizePath,
 		"-crop", fmt.Sprintf("%dx%d+%d+%d", c.Width, c.Height, c.X, c.Y), "+repage"}
 	args = append(args, imageOrientationUndo[strings.TrimSpace(orientation.String())]...)

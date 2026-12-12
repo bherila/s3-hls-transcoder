@@ -93,6 +93,12 @@ func ProbeSource(ctx context.Context, input string) (*ProbeResult, error) {
 }
 
 // parseProbeOutput turns ffprobe's JSON into a ProbeResult.
+// Validate both the decoded frame and the square-pixel display before
+// selecting any rungs. Include UHD 8K and its portrait equivalent.
+func supportedVideoSize(w, h int) bool {
+	return w > 0 && h > 0 && max(w, h) <= 8192 && w*h <= 8192*4320 && max(w, h) <= 6*min(w, h)
+}
+
 func parseProbeOutput(raw []byte, input string) (*ProbeResult, error) {
 	var data ffprobeOutput
 	if err := json.Unmarshal(raw, &data); err != nil {
@@ -116,13 +122,20 @@ func parseProbeOutput(raw []byte, input string) (*ProbeResult, error) {
 		return nil, fmt.Errorf("no video stream found in %s", input)
 	}
 
+	if !supportedVideoSize(video.Width, video.Height) {
+		return nil, fmt.Errorf("unsupported video frame size %dx%d", video.Width, video.Height)
+	}
 	rotation := streamRotation(video)
 	width, height := video.Width, video.Height
 	// Non-square pixels: the display width is the coded width × SAR, which is
 	// what the rungs must be sized from (FFmpeg: DAR = iw/ih × sar).
 	anamorphic := false
 	if num, den, ok := parseRatio(video.SampleAspectRatio); ok && num != den {
-		width = int(math.Round(float64(width) * float64(num) / float64(den)))
+		displayWidth := math.Round(float64(width) * float64(num) / float64(den))
+		if displayWidth > 8192 || !supportedVideoSize(int(displayWidth), height) {
+			return nil, fmt.Errorf("unsupported video display size %.0fx%d", displayWidth, height)
+		}
+		width = int(displayWidth)
 		anamorphic = true
 	}
 	frameWidth, frameHeight := video.Width, video.Height
