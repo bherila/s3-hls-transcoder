@@ -240,3 +240,22 @@ func TestReencodeOnlyTargetsTheMappedContent(t *testing.T) {
 		t.Error("changed bytes: the re-encode must be dropped")
 	}
 }
+
+func TestProbeBoundsFrameAndDisplaySize(t *testing.T) {
+	for _, fields := range []string{
+		`"width":8193,"height":4320`,
+		`"width":6000,"height":6000`,
+		`"width":720,"height":480,"sample_aspect_ratio":"20:1"`,
+		`"width":720,"height":480,"sample_aspect_ratio":"1:20"`,
+		`"width":720,"height":480,"sample_aspect_ratio":"1:5000"`,
+	} {
+		if _, err := parseProbeOutput([]byte(`{"streams":[{"codec_type":"video",`+fields+`}]}`), "fixture"); err == nil {
+			t.Errorf("accepted %s", fields)
+		}
+	}
+	for _, size := range [][2]int{{8192, 4320}, {4320, 8192}, {600, 100}, {100, 600}} {
+		if !supportedVideoSize(size[0], size[1]) {
+			t.Errorf("rejected %v", size)
+		}
+	}
+}

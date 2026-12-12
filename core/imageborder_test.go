@@ -672,3 +672,12 @@ func TestImageMappingBorderCurrent(t *testing.T) {
 		t.Error("nil mapping is current")
 	}
 }
+
+func TestBorderPicturePixelLimitBeforeDecode(t *testing.T) {
+	for _, size := range [][2]int{{8000, 4001}, {1, 0}, {int(^uint(0) >> 1), 2}} {
+		border := &ImageBorder{Width: size[0], Height: size[1], Crop: &CropBox{0, 0, 100, 100}}
+		if _, err := CropImageBorder(context.Background(), "unused", t.TempDir(), border); err == nil || !strings.Contains(err.Error(), "pixel budget") {
+			t.Fatalf("%v: %v", size, err)
+		}
+	}
+}

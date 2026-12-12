@@ -337,3 +337,10 @@ commands also have an 8 MiB limit on diagnostic output per invocation.
 Crossing a limit stops that command and reports an analysis error. Partial
 metadata and images are discarded. The HTTP wake server allows ten seconds
 for reading a request, including any ignored body.
+
+Video probes accept coded and display dimensions up to 8192 pixels per
+side, 8192 × 4320 pixels total, and a long-to-short side ratio up to 6:1.
+This includes the effect of non-square pixels. The optional second image
+hash is skipped with a recorded error above 32 million source pixels.
+Its ImageMagick pixel cache is limited to 256 MiB each for memory and
+mapped storage and 512 MiB for disk.
