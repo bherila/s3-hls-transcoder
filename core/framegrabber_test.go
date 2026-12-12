@@ -511,3 +511,27 @@ func TestLeasesRecordTheirPurpose(t *testing.T) {
 		t.Errorf("lease body = %+v", body)
 	}
 }
+
+func TestFrameBatchResumesAndWrapsWithoutChangingSource(t *testing.T) {
+	fake := &cleanupS3Fake{}
+	client := newCleanupS3Client(t, fake)
+	pair := BucketPair{Source: BucketConfig{Bucket: "src"}, Dest: BucketConfig{Bucket: "dest"}}
+	id := "sha256:" + strings.Repeat("c", 64)
+	prefix := "jobs/"
+	for i := 0; i < frameBatchSize; i++ {
+		fake.put("src", prefix+id+"/"+strconv.Itoa(1000+i)+".json", map[string]any{})
+		fake.put("dest", FrameKey(id, int64(1000+i)), map[string]any{})
+	}
+	fake.put("src", prefix+id+"/9000.json", map[string]any{})
+	fake.put("dest", FrameKey(id, 9000), map[string]any{})
+	for i, want := range []int{frameBatchSize, 1, frameBatchSize} {
+		var sum RunSummary
+		runPairFrameRequests(context.Background(), client, client, pair, prefix, NewLogger(LevelError), &sum)
+		if int(sum.Cached) != want || sum.Failed != 0 || fake.has("dest", frameCheckpoint) != (i != 1) {
+			t.Fatalf("run %d: %+v", i, sum)
+		}
+		if !fake.has("src", prefix+id+"/9000.json") {
+			t.Fatal("source changed")
+		}
+	}
+}

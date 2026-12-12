@@ -237,7 +237,7 @@ type FrameRunnerOptions struct {
 }
 
 // NewFrameRunner returns the frame worker's run function: for each pair, take
-// the frame lock, answer every pending request, and release it. Calls are
+// the frame lock, answer one bounded batch, and release it. Calls are
 // serialized.
 func NewFrameRunner(opts FrameRunnerOptions) RunFunc {
 	var mu sync.Mutex
@@ -291,8 +291,40 @@ func runFrameRequests(parent context.Context, cfg *Config, logger *Logger, prefi
 	return sum
 }
 
+const frameBatchSize = 64
+const frameCheckpoint = ".framegrabber.cursor.json"
+
 func runPairFrameRequests(ctx context.Context, sourceClient, destClient *s3.Client, pair BucketPair, prefix string, logger *Logger, sum *RunSummary) {
-	scan := ScanOptions{Prefix: prefix, Filter: func(key string) bool { return strings.HasSuffix(key, ".json") }}
+	cursor, err := getJSONObject[sourceCheckpoint](ctx, destClient, pair.Dest.Bucket, frameCheckpoint)
+	if err != nil {
+		sum.Failed++
+		logger.Error("frame checkpoint read failed", Fields{"error": err.Error()})
+		return
+	}
+	var after, last string
+	if cursor != nil && cursor.Version == 1 && cursor.SourceBucket == pair.Source.Bucket &&
+		normalizeEndpoint(cursor.SourceEndpoint) == normalizeEndpoint(pair.Source.Endpoint) &&
+		cursor.SourcePrefix == prefix && strings.HasPrefix(cursor.LastSourceKey, prefix) {
+		after = cursor.LastSourceKey
+	}
+	// Store progress before releasing the pair lock, even when extraction ran
+	// out of time. An interrupted request gets another turn on the next sweep.
+	defer func() {
+		if last == "" || last == after {
+			return
+		}
+		save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := putJSONObject(save, destClient, pair.Dest.Bucket, frameCheckpoint, sourceCheckpoint{
+			Version: 1, SourceBucket: pair.Source.Bucket, SourceEndpoint: pair.Source.Endpoint,
+			SourcePrefix: prefix, LastSourceKey: last,
+		}); err != nil {
+			sum.Failed++
+			logger.Error("frame checkpoint write failed", Fields{"error": err.Error()})
+		}
+	}()
+	seen := 0
+	scan := ScanOptions{Prefix: prefix, StartAfter: after, IncludeFolders: true, Filter: func(string) bool { return true }}
 	for obj, err := range ScanSource(ctx, sourceClient, pair.Source.Bucket, scan) {
 		if ctx.Err() != nil {
 			return
@@ -301,6 +333,14 @@ func runPairFrameRequests(ctx context.Context, sourceClient, destClient *s3.Clie
 			sum.Failed++
 			logger.Error("frame request scan failed", Fields{"error": err.Error()})
 			return
+		}
+		if seen == frameBatchSize {
+			return
+		}
+		seen++
+		last = obj.Key
+		if !strings.HasSuffix(obj.Key, ".json") {
+			continue
 		}
 		req, err := ParseFrameRequestKey(prefix, obj.Key)
 		if err != nil {
@@ -327,6 +367,14 @@ func runPairFrameRequests(ctx context.Context, sourceClient, destClient *s3.Clie
 			sum.Errored++
 		case frameDeferred:
 			sum.Busy++
+		}
+	}
+	// A complete sweep starts over next time, including keys added before the cursor.
+	last = ""
+	if cursor != nil && ctx.Err() == nil {
+		if _, err := destClient.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(pair.Dest.Bucket), Key: aws.String(frameCheckpoint)}); err != nil {
+			sum.Failed++
+			logger.Error("frame checkpoint reset failed", Fields{"error": err.Error()})
 		}
 	}
 }

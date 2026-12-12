@@ -37,7 +37,7 @@ func ScanSource(ctx context.Context, client *s3.Client, bucket string, opts Scan
 					continue
 				}
 				key := *o.Key
-				if strings.HasSuffix(key, "/") && *o.Size == 0 {
+				if !opts.IncludeFolders && strings.HasSuffix(key, "/") && *o.Size == 0 {
 					continue
 				}
 				if !filter(key) {
