@@ -108,11 +108,9 @@ type SceneOptions struct {
 // AnalyzeScenes runs detection over a local source and writes thumbnails into
 // opts.OutputDir/scenes/. The caller uploads those before scenes.json.
 func AnalyzeScenes(ctx context.Context, opts SceneOptions) (*SceneAnalysis, error) {
-	metaPath := filepath.Join(opts.OutputDir, "scdet.txt")
 	if err := os.MkdirAll(opts.OutputDir, 0o755); err != nil {
 		return nil, err
 	}
-	defer os.Remove(metaPath)
 
 	vf := strings.Join([]string{
 		shortEdgeScale(sceneAnalysisShortEdge),
@@ -120,22 +118,17 @@ func AnalyzeScenes(ctx context.Context, opts SceneOptions) (*SceneAnalysis, erro
 		fmt.Sprintf("scdet=threshold=%s", formatFloat(opts.Threshold)),
 		// Keep only frames scdet marked as a cut, then print their metadata.
 		"metadata=mode=select:key=lavfi.scd.time",
-		"metadata=mode=print:file=" + filterPath(metaPath),
+		"metadata=mode=print:file=-",
 	}, ",")
-	cmd := exec.CommandContext(ctx, findFfmpeg(), "-hide_banner", "-nostats", "-i", opts.Input,
-		"-map", "0:v:0", "-an", "-sn", "-dn", "-vf", vf, "-f", "null", "-")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("ffmpeg scene detection failed: %w\nstderr: %s", err, tail(stderr.String(), 1000))
-	}
-
-	printed, err := os.ReadFile(metaPath)
+	args := []string{"-hide_banner", "-nostats", "-i", opts.Input,
+		"-map", "0:v:0", "-an", "-sn", "-dn", "-vf", vf, "-f", "null", "-"}
+	var printed bytes.Buffer
+	stderr, err := runAnalysis(ctx, findFfmpeg(), args, &printed, maxAnalysisMetadata)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("ffmpeg scene detection failed: %w", err)
 	}
-	cuts := parseSceneCuts(printed)
-	blacks := parseBlackSegments(stderr.Bytes())
+	cuts := parseSceneCuts(printed.Bytes())
+	blacks := parseBlackSegments(stderr)
 	durationMs := int64(math.Round(opts.DurationSeconds * 1000))
 
 	cuts = mergeSceneCuts(cuts, sceneMergeWindowMs)
@@ -226,12 +219,6 @@ func shiftSceneTimes(a *SceneAnalysis, written map[int64]bool, leadUs int64, sou
 // ratio and an even long side, for landscape and portrait sources alike.
 func shortEdgeScale(edge int) string {
 	return fmt.Sprintf("scale=w='if(gte(iw,ih),-2,%d)':h='if(gte(iw,ih),%d,-2)'", edge, edge)
-}
-
-// filterPath escapes a path for use as a filter option value.
-func filterPath(path string) string {
-	r := strings.NewReplacer(`\`, `\\`, `:`, `\:`, `'`, `\'`, `,`, `\,`)
-	return r.Replace(path)
 }
 
 func formatFloat(f float64) string { return strconv.FormatFloat(f, 'f', -1, 64) }

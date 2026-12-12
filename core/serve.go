@@ -184,6 +184,7 @@ func serveWakeHTTP(ctx context.Context, opts ServeOptions, wake chan<- struct{})
 		Addr:              opts.WakeHTTPAddr,
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       10 * time.Second, // also bound net/http draining an ignored request body
 	}
 	listener, err := newListener(ctx, opts.WakeHTTPAddr)
 	if err != nil {

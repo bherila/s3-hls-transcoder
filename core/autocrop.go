@@ -6,9 +6,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -137,16 +134,16 @@ func (s cropSample) empty() bool { return s.x2 < s.x1 || s.y2 < s.y1 }
 
 // DetectAutoCrop measures input's black bars. frameW/frameH are the decoded,
 // upright frame size (ProbeResult.FrameWidth/FrameHeight). input may be a
-// local path or a URL ffmpeg can read; workDir holds a scratch file.
-func DetectAutoCrop(ctx context.Context, input string, frameW, frameH int, workDir string) (*AutoCropResult, error) {
-	samples, err := runCropdetect(ctx, input, true, workDir)
+// local path or a URL ffmpeg can read. Metadata is piped from ffmpeg.
+func DetectAutoCrop(ctx context.Context, input string, frameW, frameH int, _ string) (*AutoCropResult, error) {
+	samples, err := runCropdetect(ctx, input, true)
 	if err != nil {
 		return nil, err
 	}
 	if len(samples) < cropMinSamples {
 		// Few keyframes (a short clip, or a sparse GOP): look at decoded
 		// frames instead. Only short or unusual videos get here.
-		if samples, err = runCropdetect(ctx, input, false, workDir); err != nil {
+		if samples, err = runCropdetect(ctx, input, false); err != nil {
 			return nil, err
 		}
 	}
@@ -158,15 +155,12 @@ func DetectAutoCrop(ctx context.Context, input string, frameW, frameH int, workD
 	}, nil
 }
 
-func runCropdetect(ctx context.Context, input string, keyframesOnly bool, workDir string) ([]cropSample, error) {
-	metaPath := filepath.Join(workDir, "cropdetect.txt")
-	defer os.Remove(metaPath)
-
+func runCropdetect(ctx context.Context, input string, keyframesOnly bool) ([]cropSample, error) {
 	// reset=1: every frame is measured on its own (the union is taken here,
 	// where empty frames can be told apart); skip=0: keep the first frames.
 	filters := []string{
 		fmt.Sprintf("cropdetect=limit=%s:round=1:reset=1:skip=0", formatFloat(cropdetectLimit)),
-		"metadata=mode=print:file=" + filterPath(metaPath),
+		"metadata=mode=print:file=-",
 	}
 	args := []string{"-hide_banner", "-nostats", "-loglevel", "error"}
 	if keyframesOnly {
@@ -176,20 +170,11 @@ func runCropdetect(ctx context.Context, input string, keyframesOnly bool, workDi
 	}
 	args = append(args, "-i", input, "-map", "0:v:0", "-an", "-sn", "-dn",
 		"-vf", strings.Join(filters, ","), "-f", "null", "-")
-	cmd := exec.CommandContext(ctx, findFfmpeg(), args...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("ffmpeg cropdetect failed: %w\nstderr: %s", err, tail(stderr.String(), 1000))
+	var printed bytes.Buffer
+	if _, err := runAnalysis(ctx, findFfmpeg(), args, &printed, maxAnalysisMetadata); err != nil {
+		return nil, fmt.Errorf("ffmpeg cropdetect failed: %w", err)
 	}
-	printed, err := os.ReadFile(metaPath)
-	if os.IsNotExist(err) {
-		return nil, nil // no frame decoded
-	}
-	if err != nil {
-		return nil, err
-	}
-	return parseCropdetect(printed), nil
+	return parseCropdetect(printed.Bytes()), nil
 }
 
 // parseCropdetect reads the per-frame lavfi.cropdetect.{x1,y1,x2,y2} values
