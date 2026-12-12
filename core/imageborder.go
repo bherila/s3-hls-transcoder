@@ -409,14 +409,10 @@ func CropImageBorder(ctx context.Context, input, workDir string, border *ImageBo
 	if border == nil || border.Crop == nil {
 		return "", fmt.Errorf("no border to crop")
 	}
-	var stderr bytes.Buffer
-	orient := exec.CommandContext(ctx, findImageMagick(), "-ping", input+"[0]", "-format", "%[orientation]", "info:")
-	orient.Stderr = &stderr
-	orientation, err := orient.Output()
-	if err != nil {
-		return "", fmt.Errorf("imagemagick orientation failed: %w\nstderr: %s", err, tail(stderr.String(), 1000))
+	var orientation bytes.Buffer
+	if _, err := runAnalysis(ctx, findImageMagick(), []string{"-ping", input + "[0]", "-format", "%[orientation]", "info:"}, &orientation, 1024); err != nil {
+		return "", fmt.Errorf("imagemagick orientation failed: %w", err)
 	}
-
 	sizePath := filepath.Join(workDir, "border-picture-size.txt")
 	defer os.Remove(sizePath)
 	out := filepath.Join(workDir, "border-picture.pnm")
@@ -424,13 +420,18 @@ func CropImageBorder(ctx context.Context, input, workDir string, border *ImageBo
 	args := []string{input + "[0]", "-auto-orient", "-strip",
 		"-format", "%w %h", "-write", "info:" + sizePath,
 		"-crop", fmt.Sprintf("%dx%d+%d+%d", c.Width, c.Height, c.X, c.Y), "+repage"}
-	args = append(args, imageOrientationUndo[strings.TrimSpace(string(orientation))]...)
-	stderr.Reset()
-	cmd := exec.CommandContext(ctx, findImageMagick(), append(args, "pnm:"+out)...)
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	args = append(args, imageOrientationUndo[strings.TrimSpace(orientation.String())]...)
+	file, err := os.Create(out)
+	if err != nil {
+		return "", err
+	}
+	_, err = runAnalysis(ctx, findImageMagick(), append(args, "pnm:-"), file, maxBorderPicture)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
 		os.Remove(out)
-		return "", fmt.Errorf("imagemagick crop failed: %w\nstderr: %s", err, tail(stderr.String(), 1000))
+		return "", fmt.Errorf("imagemagick crop failed: %w", err)
 	}
 	// The crop is in the measured frame's pixels: refuse any other frame.
 	size, _ := os.ReadFile(sizePath)

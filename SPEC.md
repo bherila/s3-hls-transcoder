@@ -328,3 +328,12 @@ See [FUTURE.md](./FUTURE.md). Notable explicit non-features:
 - Auth on playback URLs.
 - Subtitles / multi-audio-track passthrough.
 - Per-video config overrides.
+
+### Analysis resource limits
+
+Each scene or crop detection pass accepts up to 32 MiB of FFmpeg metadata.
+The image border hash accepts up to 128 MiB of cropped PNM output. These
+commands also have an 8 MiB limit on diagnostic output per invocation.
+Crossing a limit stops that command and reports an analysis error. Partial
+metadata and images are discarded. The HTTP wake server allows ten seconds
+for reading a request, including any ignored body.

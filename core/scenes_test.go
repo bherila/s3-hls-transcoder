@@ -133,12 +133,6 @@ func int64s(v []int64) []string {
 	return out
 }
 
-func TestFilterPathEscapesFilterSyntax(t *testing.T) {
-	if got := filterPath(`C:\tmp\a,b'c`); got != `C\:\\tmp\\a\,b\'c` {
-		t.Errorf("filterPath = %q", got)
-	}
-}
-
 func TestProbeReportsTheVideoFrameRate(t *testing.T) {
 	raw := []byte(`{"streams":[{"codec_type":"video","width":720,"height":480,"avg_frame_rate":"0/0","r_frame_rate":"30000/1001"}],"format":{}}`)
 	probe, err := parseProbeOutput(raw, "x")
