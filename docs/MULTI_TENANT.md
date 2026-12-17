@@ -202,3 +202,17 @@ restarts listing from the beginning but temporarily loses scheduling progress.
 
 No bucket moves, mapping migrations, app code changes or deployment operations
 are required by the code change itself.
+
+## Separate HLS wrapping keys
+
+For each of `hlsEncryption`, `hlsKekId`, `hlsKek` and `hlsKeks`, the first
+nonempty value wins. Set it on the destination first, then the pair, then
+use the environment fallback (`HLS_ENCRYPTION`, `HLS_KEK_ID`, `HLS_KEK`,
+`HLS_KEKS`). Use distinct key sets for independent applications. Keep
+pair JSON containing KEKs in a read-only secret mount. Give both the
+transcoder and frame worker the current key and additional unwrap set.
+The consuming app needs the complete unwrap set, including the current key.
+
+`hlskeys --pair` selection uses the pair name or `pair-<zero-based index>`
+for an unnamed pair. Put the command name before flags. See the
+[maintenance runbook](HLS_ENCRYPTION.md).

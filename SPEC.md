@@ -246,6 +246,32 @@ Go worker only. `AUTO_CROP` is `off` (default), `detect` or `on`; a pair's `auto
 
 ---
 
+## 6d. Optional HLS encryption
+
+`HLS_ENCRYPTION=off` is the default. Setting `aes-128` requires a current
+KEK and id at startup. Existing cache hits retain the encryption state of
+their original encode. Each new encode uses a random 16-byte data key, a
+random 16-hex-character key id and an independent 16-byte IV per rendition.
+After ffmpeg runs, Go applies AES-128-CBC with PKCS#7 padding separately to
+each init and segment. The data key stays in process memory. Only its
+AES-256-GCM envelope is uploaded. See the [wire contract](docs/INTEGRATION.md#encrypted-output-optional).
+
+Publish the envelope before media, then the rendition playlists and the
+master last. Write `metadata.json` with `encryption.method` of `NONE` or
+`AES-128` and, for encrypted output, `encryption.kek` and `encryption.dk`
+holding ids. Older metadata may omit this field. Frame and scene readers
+use the key specified in the actual rendition playlist. A missing KEK or
+failed unwrap fails the read and leaves a frame request retryable.
+
+The [hlskeys tool](docs/HLS_ENCRYPTION.md) transforms existing media with
+freshly tagged filenames under the pair lock and per-content lease. On a
+retry, a pending publish record identifies the master by SHA-256. A switch
+that reached the bucket finishes its metadata change. Otherwise the staged
+objects are queued for retirement and a fresh generation can be attempted.
+The retirement queue holds old objects for a grace period and rechecks the
+active tree before removing media followed by envelopes. Normal last-source
+cleanup still removes the entire content prefix, including its keys.
+
 ## 7. Concurrency contract
 
 - **At most one runner per (endpoint, dest bucket) pair** is permitted at a time, enforced by the global lock at `.transcoder.lock`.

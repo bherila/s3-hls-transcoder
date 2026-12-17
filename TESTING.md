@@ -48,3 +48,11 @@ All tests live in `core/` next to the code. No live buckets are used: S3 behavio
 | `build` | `gofmt`, `go vet`, `go build`, installs ffmpeg and ImageMagick, `go test ./... -race` with both `REQUIRE_*` set |
 
 Container images are published by `docker-publish.yml` (transcoder and frame grabber) and `docker-publish-imagehasher.yml`.
+
+## HLS interoperability
+
+Run `HLS_FIXTURE_DIR=/path/to/empty/scratch go test ./core -run '^TestEncryptedFixture$' -count=1`
+to export the synthetic two-rendition fixture. In Vora run
+`HLS_FIXTURE_DIR=/path/to/empty/scratch vendor/bin/phpunit tests/interop/GoHlsOutputTest.php`.
+This calls the application's read-only verifier on real Go-encrypted output.
+No bucket access or deployment keys are needed.

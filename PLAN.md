@@ -281,6 +281,10 @@ Each pair JSON object:
 | `DEST_REGION`                 |    no    | `auto`               |                                                                               |
 | `HLS_LADDER`                  |    no    | (built-in)           | JSON array overriding ABR ladder                                              |
 | `REENCODE_BELOW_VERSION`      |    no    | —                    | Re-encode outputs an older encoder got wrong: layout before 0.2.0, HDR before 0.3.0 (see above) |
+| `HLS_ENCRYPTION` | no | `off` | `aes-128` encrypts new CMAF encodes. See [operations](docs/HLS_ENCRYPTION.md). |
+| `HLS_KEK_ID` | for encryption | — | Active wrapping key id, 1–16 lowercase letters or digits |
+| `HLS_KEK` | for encryption | — | Active 32-byte wrapping key in standard base64 |
+| `HLS_KEKS` | no | — | Additional unwrap keys, comma-separated `id:base64` pairs |
 | `AUTO_CROP`                   |    no    | `off`                | Go worker: `detect` measures black bars, `on` also removes them (SPEC §6c)    |
 | `AUTO_CROP_BACKFILL`          |    no    | `false`              | Go worker: check already-encoded content under the current `AUTO_CROP` mode   |
 | `IMAGE_BORDER_DETECTION`      |    no    | `true`               | `cmd/imagehasher`: record solid image borders (INTEGRATION.md §6)             |
