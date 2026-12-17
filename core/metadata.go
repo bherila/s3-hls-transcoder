@@ -48,12 +48,13 @@ type MetadataPerceptualMatch struct {
 
 // OutputMetadata is written to by-id/<contentID>/metadata.json.
 type OutputMetadata struct {
-	ContentID      string          `json:"contentId"`
-	EncoderVersion string          `json:"encoderVersion"`
-	EncodedAt      string          `json:"encodedAt"`
-	Source         MetadataSource  `json:"source"`
-	Ladder         []LadderRung    `json:"ladder"`
-	Analysis       *OutputAnalysis `json:"analysis,omitempty"`
+	Encryption     *EncryptionMetadata `json:"encryption,omitempty"`
+	ContentID      string              `json:"contentId"`
+	EncoderVersion string              `json:"encoderVersion"`
+	EncodedAt      string              `json:"encodedAt"`
+	Source         MetadataSource      `json:"source"`
+	Ladder         []LadderRung        `json:"ladder"`
+	Analysis       *OutputAnalysis     `json:"analysis,omitempty"`
 	// PerceptualMatches lists earlier-encoded content that looked the same at
 	// encode time, highest similarity first. nil (absent) means an encoder that
 	// predates the field; an empty list means checked, none found. Advisory

@@ -391,11 +391,11 @@ func TestFrameRequestRewrittenAfterAnErrorIsRetried(t *testing.T) {
 	logger := NewLogger(LevelError)
 
 	stale := FrameRequest{ContentID: contentID, Ms: 500, LastModified: time.Now().Add(-time.Hour)}
-	if outcome, err := processFrameRequest(context.Background(), client, "dest", stale, logger); err != nil || outcome != frameAlreadyDone {
+	if outcome, err := processFrameRequest(context.Background(), client, "dest", stale, logger, hlsKeys{}); err != nil || outcome != frameAlreadyDone {
 		t.Fatalf("a request older than its error marker is answered: outcome=%v err=%v", outcome, err)
 	}
 	fresh := FrameRequest{ContentID: contentID, Ms: 500, LastModified: time.Now().Add(time.Hour)}
-	if outcome, err := processFrameRequest(context.Background(), client, "dest", fresh, logger); err != nil || outcome != frameWritten {
+	if outcome, err := processFrameRequest(context.Background(), client, "dest", fresh, logger, hlsKeys{}); err != nil || outcome != frameWritten {
 		t.Fatalf("a rewritten request is retried: outcome=%v err=%v", outcome, err)
 	}
 	if fake.has("dest", FrameErrorKey(contentID, 500)) {
@@ -437,7 +437,7 @@ func TestFrameWorkerWaitsOutATranscodeButNotASceneAnalysis(t *testing.T) {
 				fake.put("dest", LeaseKey(contentID), *tc.lease)
 			}
 			req := FrameRequest{ContentID: contentID, Ms: 500, LastModified: time.Now()}
-			outcome, err := processFrameRequest(context.Background(), client, "dest", req, logger)
+			outcome, err := processFrameRequest(context.Background(), client, "dest", req, logger, hlsKeys{})
 			if err != nil || outcome != tc.want {
 				t.Fatalf("outcome=%v err=%v, want %v", outcome, err, tc.want)
 			}
@@ -474,7 +474,7 @@ func TestFrameDiscardedWhenTheOutputChangesDuringExtraction(t *testing.T) {
 		req := FrameRequest{ContentID: contentID, Ms: ms, LastModified: time.Now()}
 		once = sync.Once{}
 		fake.put("dest", MetadataKey(contentID), OutputMetadata{ContentID: contentID, EncoderVersion: "1.0.0", EncodedAt: "2026-11-01T00:00:00Z"})
-		if outcome, err := processFrameRequest(context.Background(), client, "dest", req, logger); err != nil || outcome != frameDeferred {
+		if outcome, err := processFrameRequest(context.Background(), client, "dest", req, logger, hlsKeys{}); err != nil || outcome != frameDeferred {
 			t.Fatalf("ms=%d: outcome=%v err=%v, want deferred", ms, outcome, err)
 		}
 		if fake.has("dest", FrameKey(contentID, ms)) || fake.has("dest", FrameThumbKey(contentID, ms)) || fake.has("dest", FrameErrorKey(contentID, ms)) {
@@ -486,11 +486,11 @@ func TestFrameDiscardedWhenTheOutputChangesDuringExtraction(t *testing.T) {
 	// frame is kept when the content is re-encoded again.
 	fake.onGet = nil
 	req := FrameRequest{ContentID: contentID, Ms: 500, LastModified: time.Now()}
-	if outcome, err := processFrameRequest(context.Background(), client, "dest", req, logger); err != nil || outcome != frameWritten {
+	if outcome, err := processFrameRequest(context.Background(), client, "dest", req, logger, hlsKeys{}); err != nil || outcome != frameWritten {
 		t.Fatalf("stable output: outcome=%v err=%v", outcome, err)
 	}
 	fake.put("dest", MetadataKey(contentID), OutputMetadata{ContentID: contentID, EncoderVersion: "1.2.0", EncodedAt: "2026-12-01T00:00:00Z"})
-	if outcome, err := processFrameRequest(context.Background(), client, "dest", req, logger); err != nil || outcome != frameAlreadyDone {
+	if outcome, err := processFrameRequest(context.Background(), client, "dest", req, logger, hlsKeys{}); err != nil || outcome != frameAlreadyDone {
 		t.Fatalf("after a re-encode the frame is kept: outcome=%v err=%v", outcome, err)
 	}
 }

@@ -34,6 +34,7 @@ type BucketConfig struct {
 
 // BucketPair is one source→dest transcoding job.
 type BucketPair struct {
+	hls hlsKeys
 	// Name is an optional operator label, never part of object paths.
 	Name   string
 	Source BucketConfig
@@ -225,6 +226,7 @@ func LoadConfig(platform Platform) (*Config, error) {
 }
 
 type bucketInput struct {
+	encryptionInput
 	Bucket          string `json:"bucket"`
 	Endpoint        string `json:"endpoint"`
 	AccessKeyID     string `json:"accessKeyId"`
@@ -235,6 +237,7 @@ type bucketInput struct {
 }
 
 type pairInput struct {
+	encryptionInput
 	Name            string       `json:"name"`
 	Source          *bucketInput `json:"source"`
 	Dest            *bucketInput `json:"dest"`
@@ -286,7 +289,11 @@ func parseBucketsConfigJSON(raw []byte, sourceName string) ([]BucketPair, error)
 		if err != nil {
 			return nil, err
 		}
-		pair := BucketPair{Name: in.Name, Source: src, Dest: dst}
+		keys, err := resolveHLSKeys(in.Dest.encryptionInput, in.encryptionInput)
+		if err != nil {
+			return nil, fmt.Errorf("%s[%d]: %w", sourceName, i, err)
+		}
+		pair := BucketPair{Name: in.Name, Source: src, Dest: dst, hls: keys}
 		if strings.TrimSpace(in.AutoCrop) != "" {
 			if pair.AutoCrop, err = ParseAutoCropMode(in.AutoCrop); err != nil {
 				return nil, fmt.Errorf("%s[%d].autoCrop %w", sourceName, i, err)
@@ -342,7 +349,8 @@ func singlePairFromEnv() (BucketPair, error) {
 	if err != nil {
 		return BucketPair{}, err
 	}
-	return BucketPair{Source: src, Dest: dst}, nil
+	keys, err := resolveHLSKeys(encryptionInput{}, encryptionInput{})
+	return BucketPair{Source: src, Dest: dst, hls: keys}, err
 }
 
 func requiredBucket(prefix string) (BucketConfig, error) {

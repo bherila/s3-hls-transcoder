@@ -244,6 +244,10 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	}
 
 	// 11. Upload HLS tree.
+	encryption, err := a.pair.hls.prepareOutput(ctx, contentID, outputDir)
+	if err != nil {
+		return 0, err
+	}
 	if _, err := UploadDirectory(ctx, a.destClient, dest, ByIDPrefix(contentID), outputDir, 8); err != nil {
 		return 0, err
 	}
@@ -258,7 +262,7 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	}
 
 	// 13. Metadata + mapping.
-	md := OutputMetadata{ContentID: contentID, EncoderVersion: Version, EncodedAt: nowISO(), Source: sourceMetadata(probe), Ladder: ladder, PerceptualMatches: MetadataMatches(matches), AutoCrop: autoCrop, ToneMapped: toneMap != ""}
+	md := OutputMetadata{Encryption: encryption, ContentID: contentID, EncoderVersion: Version, EncodedAt: nowISO(), Source: sourceMetadata(probe), Ladder: ladder, PerceptualMatches: MetadataMatches(matches), AutoCrop: autoCrop, ToneMapped: toneMap != ""}
 	if err := WriteMetadata(ctx, a.destClient, dest, md); err != nil {
 		return 0, err
 	}
@@ -278,7 +282,7 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	// here leaves it without suggestions (a later backfill can add them) and
 	// never fails the source.
 	if a.cfg.SceneAnalysis {
-		if err := publishSceneAnalysis(ctx, a, contentID, localSource, probe.DurationSeconds, tempDir, localHLSGetter(outputDir), &md); err != nil && ctx.Err() == nil {
+		if err := publishSceneAnalysis(ctx, a, contentID, localSource, probe.DurationSeconds, tempDir, a.pair.hls.reader(contentID, localHLSGetter(outputDir)), &md); err != nil && ctx.Err() == nil {
 			a.logger.Error("scene analysis failed; output published without it", Fields{"sourceKey": source.Key, "contentId": contentID, "error": err.Error()})
 		}
 	}
@@ -298,9 +302,9 @@ func localHLSGetter(dir string) hlsObjectGetter {
 
 // bucketHLSGetter reads a published content's tree from the destination bucket.
 func bucketHLSGetter(a pairArgs, contentID string) hlsObjectGetter {
-	return func(ctx context.Context, rel string) ([]byte, error) {
+	return a.pair.hls.reader(contentID, func(ctx context.Context, rel string) ([]byte, error) {
 		return getObjectBytes(ctx, a.destClient, a.pair.Dest.Bucket, ByIDPrefix(contentID)+rel)
-	}
+	})
 }
 
 func (a pairArgs) noteCachedSource(source SourceObject, m SourceMapping) {

@@ -37,12 +37,14 @@ func ContentTypeFor(filename string) string {
 }
 
 // uploadTier orders an HLS tree's uploads so a reader never sees a playlist
-// before what it references: media first, then each rendition's playlist,
+// before what it references: wrapped keys, media, then each rendition's playlist,
 // then master.m3u8. A re-encode in place therefore switches over only when
 // the new master lands, and an interrupted upload leaves the old one live.
 func uploadTier(rel string) int {
 	rel = filepath.ToSlash(rel)
 	switch {
+	case strings.HasPrefix(rel, "keys/"):
+		return -1
 	case rel == "master.m3u8":
 		return 2
 	case strings.HasSuffix(rel, ".m3u8"):
@@ -57,7 +59,7 @@ func uploadTier(rel string) int {
 // order (each tier completes before the next starts). Large segments use
 // multipart automatically via the upload manager.
 func UploadDirectory(ctx context.Context, client *s3.Client, bucket, keyPrefix, localDir string, concurrency int) ([]string, error) {
-	var tiers [3][]string
+	var tiers [4][]string
 	if err := filepath.WalkDir(localDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -67,7 +69,7 @@ func UploadDirectory(ctx context.Context, client *s3.Client, bucket, keyPrefix, 
 			if err != nil {
 				return err
 			}
-			tiers[uploadTier(rel)] = append(tiers[uploadTier(rel)], path)
+			tiers[uploadTier(rel)+1] = append(tiers[uploadTier(rel)+1], path)
 		}
 		return nil
 	}); err != nil {
