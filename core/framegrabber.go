@@ -119,7 +119,7 @@ func outputGeneration(ctx context.Context, client *s3.Client, bucket, contentID 
 
 // processFrameRequest handles one request. Transient failures are returned
 // and retried on a later run; permanent ones become an error marker.
-func processFrameRequest(ctx context.Context, client *s3.Client, bucket string, req FrameRequest, logger *Logger) (frameOutcome, error) {
+func processFrameRequest(ctx context.Context, client *s3.Client, bucket string, req FrameRequest, logger *Logger, keys hlsKeys) (frameOutcome, error) {
 	if exists, _, err := objectInfo(ctx, client, bucket, FrameKey(req.ContentID, req.Ms)); err != nil || exists {
 		return frameAlreadyDone, err
 	}
@@ -159,7 +159,7 @@ func processFrameRequest(ctx context.Context, client *s3.Client, bucket string, 
 	get := func(ctx context.Context, rel string) ([]byte, error) {
 		return getObjectBytes(ctx, client, bucket, ByIDPrefix(req.ContentID)+rel)
 	}
-	result, err := ExtractHLSFrame(ctx, get, req.Ms, workDir)
+	result, err := ExtractHLSFrame(ctx, keys.reader(req.ContentID, get), req.Ms, workDir)
 	if err == nil || errors.Is(err, ErrFrameUnavailable) {
 		// Check again before answering, with a frame or an error marker.
 		after, changing, genErr := outputGeneration(ctx, client, bucket, req.ContentID)
@@ -349,7 +349,7 @@ func runPairFrameRequests(ctx context.Context, sourceClient, destClient *s3.Clie
 			continue
 		}
 		req.LastModified = obj.LastModified
-		outcome, err := processFrameRequest(ctx, destClient, pair.Dest.Bucket, req, logger)
+		outcome, err := processFrameRequest(ctx, destClient, pair.Dest.Bucket, req, logger, pair.hls)
 		if err != nil {
 			if ctx.Err() != nil {
 				return

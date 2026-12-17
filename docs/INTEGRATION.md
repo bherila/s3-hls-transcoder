@@ -483,6 +483,43 @@ that is public, or private and fronted by something of yours that issues signed
 URLs. If you sign them, sign the whole `by-id/<contentId>/` prefix, not just the
 master playlist, or the variant playlists and segments will 403.
 
+## Encrypted output (optional)
+
+**Deploy the consuming app first.** [Vora #397](https://github.com/bherila/vora/issues/397)
+adds key delivery to its existing HLS proxies. Keep encryption off for a
+pair until every player has key support. Plain playlists stay unchanged.
+
+A rendition declares its key before the init map. The IV covers the init
+section and each whole media object in that rendition.
+
+```m3u8
+#EXT-X-KEY:METHOD=AES-128,URI="keys/<dkId>.key",IV=0x<32 hex digits>
+#EXT-X-MAP:URI="init_<tag>.mp4"
+```
+
+Rewrite the relative URI through the same authenticated proxy as the
+manifest. `<dkId>` is exactly 16 lowercase hex characters. The `.key`
+path is virtual. For each authorized request, read the private envelope
+`by-id/<contentId>/keys/<dkId>.json` relative to the content root.
+
+```json
+{"v":1,"alg":"A256GCM","kek":"<id>","nonce":"<base64>","ct":"<base64>"}
+```
+
+Use the named 32-byte KEK and AES-256-GCM with the decoded 12-byte nonce.
+The decoded `ct` contains the encrypted 16-byte data key followed by its
+16-byte tag. The associated data is the UTF-8 encoding of
+`<contentId>|<dkId>`, including the `sha256:` scheme. Reject unknown keys,
+bad tags and malformed inputs. Never serve or presign envelope JSON.
+Return the 16 unwrapped bytes as `application/octet-stream` with
+`Cache-Control: private, no-store`. Keep key material out of logs and
+cache only wrapped data. Recheck permissions on every key request.
+
+Bucket readers can still see playlists, metadata, stills, scene images and
+fingerprints. Source files remain unchanged. Authorized viewers can save
+video. A compromised worker or application host can decrypt output.
+See [rollout, rotation and recovery](HLS_ENCRYPTION.md).
+
 ## 6. Images (`cmd/imagehasher`)
 
 The sibling worker follows the same shape for images: point it at an image

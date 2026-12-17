@@ -286,6 +286,11 @@ func abs64(v int64) int64 {
 }
 
 func TestSceneBackfillAnalysesOnlyContentThatNeedsIt(t *testing.T) {
+	t.Run("plain", func(t *testing.T) { testSceneBackfill(t, hlsKeys{}) })
+	t.Run("encrypted", func(t *testing.T) { testSceneBackfill(t, testHLSKeys()) })
+}
+
+func testSceneBackfill(t *testing.T, keys hlsKeys) {
 	requireFfmpeg(t)
 	dir := t.TempDir()
 	clip := sceneTestClip(t, dir)
@@ -302,12 +307,17 @@ func TestSceneBackfillAnalysesOnlyContentThatNeedsIt(t *testing.T) {
 	fake.objects["src/uploads/tape.mp4"] = body
 	fake.mu.Unlock()
 	// Backfill measures the playback lead from the already-published tree.
-	seedHLS(t, fake, "dest", contentID, transcodeForTest(t, clip))
-	fake.put("dest", MetadataKey(contentID), OutputMetadata{ContentID: contentID, EncoderVersion: Version, Source: MetadataSource{Width: 320, Height: 240, DurationSeconds: 7}})
+	hls := transcodeForTest(t, clip)
+	encryption, err := keys.prepareOutput(context.Background(), contentID, hls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedHLS(t, fake, "dest", contentID, hls)
+	fake.put("dest", MetadataKey(contentID), OutputMetadata{Encryption: encryption, ContentID: contentID, EncoderVersion: Version, Source: MetadataSource{Width: 320, Height: 240, DurationSeconds: 7}})
 	// sha256:legacy has a mapping but predates metadata.json.
 
 	a := pairArgs{
-		pair:   BucketPair{Source: BucketConfig{Bucket: "src"}, Dest: BucketConfig{Bucket: "dest"}},
+		pair:   BucketPair{hls: keys, Source: BucketConfig{Bucket: "src"}, Dest: BucketConfig{Bucket: "dest"}},
 		cfg:    &Config{SceneThreshold: 8, SceneThumbnailThreshold: 12, MaxRuntimeSeconds: 60, Platform: PlatformLocal},
 		logger: NewLogger(LevelError), sourceClient: client, destClient: client, lockTTLSeconds: 30,
 	}
@@ -327,7 +337,7 @@ func TestSceneBackfillAnalysesOnlyContentThatNeedsIt(t *testing.T) {
 
 	var md OutputMetadata
 	mustDecodeFake(t, fake, "dest", MetadataKey(contentID), &md)
-	if !md.HasCurrentSceneAnalysis() || md.Analysis.Scenes.Key != SceneAnalysisKey || md.Source.FrameRate != "30000/1001" {
+	if md.Encryption == nil || *md.Encryption != *encryption || !md.HasCurrentSceneAnalysis() || md.Analysis.Scenes.Key != SceneAnalysisKey || md.Source.FrameRate != "30000/1001" {
 		t.Fatalf("metadata = %+v", md)
 	}
 	var analysis SceneAnalysis

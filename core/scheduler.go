@@ -129,6 +129,26 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 				}
 				p.lock = lock
 				sum.PairsProcessed++
+				// Use the same destination lock as hlskeys. Retain the unwrap
+				// set through the final sweep when disabling encryption.
+				if !images && len(pair.hls.keys) > 0 {
+					maintenance := keyTool{client: p.args.destClient, bucket: pair.Dest.Bucket}
+					if err := maintenance.recoverPending(ctx); err != nil {
+						if ctx.Err() == nil {
+							sum.Failed++
+							p.args.logger.Error("HLS publish recovery failed", Fields{"error": err.Error()})
+						}
+						stopScheduledPair(p)
+						p.done = true
+						remaining--
+						continue
+					}
+					if err := maintenance.reap(ctx); err != nil && ctx.Err() == nil {
+						sum.Failed++
+						p.args.logger.Error("HLS retirement failed", Fields{"error": err.Error()})
+					}
+				}
+
 				p.args.logger.Info("starting pair", Fields{"sourceBucket": pair.Source.Bucket, "destBucket": pair.Dest.Bucket})
 				resume, err := readSourceCheckpoint(ctx, p.args, images)
 				if err != nil {

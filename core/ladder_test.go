@@ -196,6 +196,7 @@ func TestFfmpegGetsOnlyDefaultMediaNames(t *testing.T) {
 
 func TestUploadTierPublishesMasterLast(t *testing.T) {
 	cases := map[string]int{
+		"keys/0123456789abcdef.json":        -1,
 		"360p/seg_0-2-0-abcd1234_00000.m4s": 0,
 		"360p/init_0-2-0-abcd1234_360p.mp4": 0,
 		"360p/index.m3u8":                   1,
