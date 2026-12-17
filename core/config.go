@@ -111,7 +111,11 @@ var platformDefaultMaxRuntime = map[Platform]float64{
 
 // LoadConfig builds a Config from the environment for the given platform.
 func LoadConfig(platform Platform) (*Config, error) {
-	pairs, err := loadPairs()
+	return loadConfig(platform, false)
+}
+
+func loadConfig(platform Platform, destinationOnly bool) (*Config, error) {
+	pairs, err := loadPairs(destinationOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -250,25 +254,25 @@ type pairInput struct {
 
 // loadPairs resolves bucket pairs in priority order: BUCKETS_CONFIG_FILE,
 // BUCKETS_CONFIG, then a single pair from SOURCE_*/DEST_* env vars.
-func loadPairs() ([]BucketPair, error) {
+func loadPairs(destinationOnly bool) ([]BucketPair, error) {
 	if path := os.Getenv("BUCKETS_CONFIG_FILE"); path != "" {
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			return nil, fmt.Errorf("BUCKETS_CONFIG_FILE: %w", err)
 		}
-		return parseBucketsConfigJSON(raw, "BUCKETS_CONFIG_FILE")
+		return parseBucketsConfigJSON(raw, "BUCKETS_CONFIG_FILE", destinationOnly)
 	}
 	if raw := os.Getenv("BUCKETS_CONFIG"); raw != "" {
-		return parseBucketsConfigJSON([]byte(raw), "BUCKETS_CONFIG")
+		return parseBucketsConfigJSON([]byte(raw), "BUCKETS_CONFIG", destinationOnly)
 	}
-	pair, err := singlePairFromEnv()
+	pair, err := singlePairFromEnv(destinationOnly)
 	if err != nil {
 		return nil, err
 	}
 	return []BucketPair{pair}, nil
 }
 
-func parseBucketsConfigJSON(raw []byte, sourceName string) ([]BucketPair, error) {
+func parseBucketsConfigJSON(raw []byte, sourceName string, destinationOnly bool) ([]BucketPair, error) {
 	var inputs []pairInput
 	if err := json.Unmarshal(raw, &inputs); err != nil {
 		return nil, fmt.Errorf("%s is not valid JSON: %w", sourceName, err)
@@ -281,11 +285,11 @@ func parseBucketsConfigJSON(raw []byte, sourceName string) ([]BucketPair, error)
 		if in.Source == nil || in.Dest == nil {
 			return nil, fmt.Errorf("%s[%d] must have both 'source' and 'dest' fields", sourceName, i)
 		}
-		src, err := resolveBucket(*in.Source, in, "source", i, sourceName)
+		src, err := resolveBucket(*in.Source, in, "source", i, sourceName, !destinationOnly)
 		if err != nil {
 			return nil, err
 		}
-		dst, err := resolveBucket(*in.Dest, in, "dest", i, sourceName)
+		dst, err := resolveBucket(*in.Dest, in, "dest", i, sourceName, true)
 		if err != nil {
 			return nil, err
 		}
@@ -304,7 +308,7 @@ func parseBucketsConfigJSON(raw []byte, sourceName string) ([]BucketPair, error)
 	return pairs, nil
 }
 
-func resolveBucket(b bucketInput, pair pairInput, side string, idx int, sourceName string) (BucketConfig, error) {
+func resolveBucket(b bucketInput, pair pairInput, side string, idx int, sourceName string, requireCredentials bool) (BucketConfig, error) {
 	if b.Bucket == "" {
 		return BucketConfig{}, fmt.Errorf("%s[%d].%s.bucket is required", sourceName, idx, side)
 	}
@@ -318,7 +322,7 @@ func resolveBucket(b bucketInput, pair pairInput, side string, idx int, sourceNa
 	accessKeyID := firstNonEmpty(b.AccessKeyID, pair.AccessKeyID, os.Getenv(envPrefix+"_ACCESS_KEY_ID"))
 	secretAccessKey := firstNonEmpty(b.SecretAccessKey, pair.SecretAccessKey, os.Getenv(envPrefix+"_SECRET_ACCESS_KEY"))
 	region := firstNonEmpty(b.Region, pair.Region, os.Getenv(envPrefix+"_REGION"), "auto")
-	if accessKeyID == "" || secretAccessKey == "" {
+	if requireCredentials && (accessKeyID == "" || secretAccessKey == "") {
 		return BucketConfig{}, fmt.Errorf("%s[%d].%s bucket '%s' is missing credentials (bucket/pair level or %s_ACCESS_KEY_ID / %s_SECRET_ACCESS_KEY)",
 			sourceName, idx, side, b.Bucket, envPrefix, envPrefix)
 	}
@@ -336,8 +340,8 @@ func resolveBucket(b bucketInput, pair pairInput, side string, idx int, sourceNa
 	}, nil
 }
 
-func singlePairFromEnv() (BucketPair, error) {
-	src, err := requiredBucket("SOURCE")
+func singlePairFromEnv(destinationOnly bool) (BucketPair, error) {
+	src, err := requiredBucket("SOURCE", !destinationOnly)
 	if err != nil {
 		return BucketPair{}, err
 	}
@@ -345,7 +349,7 @@ func singlePairFromEnv() (BucketPair, error) {
 	if src.ExcludePrefix, err = NormalizeExcludePrefix(os.Getenv("SOURCE_EXCLUDE_PREFIX")); err != nil {
 		return BucketPair{}, fmt.Errorf("SOURCE_EXCLUDE_PREFIX %w", err)
 	}
-	dst, err := requiredBucket("DEST")
+	dst, err := requiredBucket("DEST", true)
 	if err != nil {
 		return BucketPair{}, err
 	}
@@ -353,10 +357,10 @@ func singlePairFromEnv() (BucketPair, error) {
 	return BucketPair{Source: src, Dest: dst, hls: keys}, err
 }
 
-func requiredBucket(prefix string) (BucketConfig, error) {
+func requiredBucket(prefix string, requireCredentials bool) (BucketConfig, error) {
 	get := func(suffix string) (string, error) {
 		v := os.Getenv(prefix + "_" + suffix)
-		if v == "" {
+		if v == "" && (requireCredentials || suffix == "BUCKET" || suffix == "ENDPOINT") {
 			return "", fmt.Errorf("missing required env var: %s_%s", prefix, suffix)
 		}
 		return v, nil

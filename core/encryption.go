@@ -74,9 +74,10 @@ func resolveHLSKeys(dest, pair encryptionInput) (hlsKeys, error) {
 }
 
 type EncryptionMetadata struct {
-	Method string `json:"method"`
-	KEK    string `json:"kek,omitempty"`
-	DK     string `json:"dk,omitempty"`
+	Rotation string `json:"rotation,omitempty"`
+	Method   string `json:"method"`
+	KEK      string `json:"kek,omitempty"`
+	DK       string `json:"dk,omitempty"`
 }
 
 type wrappedKey struct {

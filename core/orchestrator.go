@@ -248,8 +248,22 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	if err != nil {
 		return 0, err
 	}
+	maintenance := keyTool{client: a.destClient, bucket: dest}
+	var obsolete []string
+	if exists && a.pair.hls.enabled {
+		obsolete, err = maintenance.superseded(ctx, ByIDPrefix(contentID))
+		if err != nil {
+			return 0, err
+		}
+	}
 	if _, err := UploadDirectory(ctx, a.destClient, dest, ByIDPrefix(contentID), outputDir, 8); err != nil {
 		return 0, err
+	}
+
+	if len(obsolete) > 0 {
+		if err = maintenance.retire(ctx, contentID, obsolete, 2*time.Hour); err != nil {
+			return 0, err
+		}
 	}
 
 	// 12. Fingerprint blob + index.
