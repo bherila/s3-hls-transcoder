@@ -99,6 +99,7 @@ videos_hls/
       720p/...
       1080p/...
       metadata.json
+      trickplay/thumbnails.vtt, sprite-0.jpg, ...  ← optional seek previews
       .processing                   ← per-video lease (deleted on success)
   mappings/
     <full-source-path>.json         ← preserves source dir structure
@@ -288,6 +289,10 @@ Each pair JSON object:
 | `AUTO_CROP`                   |    no    | `off`                | Go worker: `detect` measures black bars, `on` also removes them (SPEC §6c)    |
 | `AUTO_CROP_BACKFILL`          |    no    | `false`              | Go worker: check already-encoded content under the current `AUTO_CROP` mode   |
 | `IMAGE_BORDER_DETECTION`      |    no    | `true`               | `cmd/imagehasher`: record solid image borders (INTEGRATION.md §6)             |
+| `TRICKPLAY`                   |    no    | `false`              | Generate seek previews for new encodes (SPEC §6e) |
+| `TRICKPLAY_INTERVAL_SECONDS`  |    no    | `2`                  | Minimum seconds per tile, a whole number from 1 to 86400 |
+| `TRICKPLAY_BACKFILL`          |    no    | `false`              | With TRICKPLAY enabled, add missing previews to existing renditions |
+| `TRICKPLAY_BACKFILL_MAX_PER_RUN` | no | `5` | Maximum preview backfill attempts per sweep |
 | `SCENE_ANALYSIS`              |    no    | `false`              | Go worker: write `scenes.json` + cut thumbnails for new encodes (SPEC §6a)    |
 | `SCENE_THRESHOLD`             |    no    | `8`                  | Lowest `scdet` score (0–100) recorded as a cut                                |
 | `SCENE_THUMBNAIL_THRESHOLD`   |    no    | `12`                 | Lowest cut score that gets a thumbnail                                        |

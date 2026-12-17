@@ -83,6 +83,11 @@ type Config struct {
 	SceneThumbnailThreshold float64
 	SceneBackfill           bool
 	SceneBackfillMaxPerRun  int
+	// Trickplay enables a WebVTT seek preview track generated from the lowest rendition.
+	Trickplay                  bool
+	TrickplayIntervalSeconds   int
+	TrickplayBackfill          bool
+	TrickplayBackfillMaxPerRun int
 	// AutoCrop is the default black-bar mode (AUTO_CROP); each pair carries
 	// the resolved mode. AutoCropBackfill re-checks content encoded or checked
 	// under another mode (see autoCropBackfillNeedsReencode).
@@ -189,6 +194,15 @@ func loadConfig(platform Platform, destinationOnly bool) (*Config, error) {
 		return nil, fmt.Errorf("SCENE_BACKFILL_MAX_PER_RUN must be a whole number ≥ 0, got %s", formatFloat(sceneBackfillMax))
 	}
 
+	trickplayInterval, err := parseNumber("TRICKPLAY_INTERVAL_SECONDS", 2)
+	if err != nil || !(trickplayInterval >= 1 && trickplayInterval <= 86400 && trickplayInterval == math.Trunc(trickplayInterval)) {
+		return nil, fmt.Errorf("TRICKPLAY_INTERVAL_SECONDS must be a whole number from 1 to 86400")
+	}
+	trickplayMax, err := parseNumber("TRICKPLAY_BACKFILL_MAX_PER_RUN", 5)
+	if err != nil || !(trickplayMax >= 0 && trickplayMax <= math.MaxInt32 && trickplayMax == math.Trunc(trickplayMax)) {
+		return nil, fmt.Errorf("TRICKPLAY_BACKFILL_MAX_PER_RUN must be a nonnegative 32-bit integer")
+	}
+
 	reencodeBelow := strings.TrimSpace(os.Getenv("REENCODE_BELOW_VERSION"))
 	if reencodeBelow != "" {
 		if _, ok := parseVersion(reencodeBelow); !ok {
@@ -226,6 +240,11 @@ func loadConfig(platform Platform, destinationOnly bool) (*Config, error) {
 		LogLevel:                logLevel,
 		Platform:                platform,
 		Warnings:                warnings,
+
+		Trickplay:                  os.Getenv("TRICKPLAY") == "true",
+		TrickplayIntervalSeconds:   int(trickplayInterval),
+		TrickplayBackfill:          os.Getenv("TRICKPLAY_BACKFILL") == "true",
+		TrickplayBackfillMaxPerRun: int(trickplayMax),
 	}, nil
 }
 

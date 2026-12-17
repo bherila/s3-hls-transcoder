@@ -48,6 +48,7 @@ type MetadataPerceptualMatch struct {
 
 // OutputMetadata is written to by-id/<contentID>/metadata.json.
 type OutputMetadata struct {
+	Trickplay      *TrickplayTrack     `json:"trickplay,omitempty"`
 	Encryption     *EncryptionMetadata `json:"encryption,omitempty"`
 	ContentID      string              `json:"contentId"`
 	EncoderVersion string              `json:"encoderVersion"`

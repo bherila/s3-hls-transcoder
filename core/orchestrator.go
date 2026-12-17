@@ -27,7 +27,8 @@ type RunSummary struct {
 	PairsProcessed int   `json:"pairsProcessed"`
 	TotalPairs     int   `json:"totalPairs"`
 	// ScenesBackfilled counts contents given a scene analysis by SCENE_BACKFILL.
-	ScenesBackfilled int `json:"scenesBackfilled,omitempty"`
+	ScenesBackfilled    int `json:"scenesBackfilled,omitempty"`
+	TrickplayBackfilled int `json:"trickplayBackfilled,omitempty"`
 	// Excluded counts sources skipped because an exclusion marker names them.
 	Excluded int `json:"excluded,omitempty"`
 }
@@ -56,8 +57,8 @@ type pairArgs struct {
 	sourceClient   *s3.Client
 	destClient     *s3.Client
 	lockTTLSeconds float64
-	// noteCached, when set, records a mapping-cache hit as a scene-analysis
-	// backfill candidate, processed after the run's sweep (see sceneBackfill).
+	// noteCached, when set, records a mapping-cache hit as an analysis
+	// backfill candidate, processed after the run's sweep (see analysisBackfill).
 	noteCached func(SourceObject, SourceMapping)
 	// excluded holds the source keys this pass's exclusion markers name
 	// (nil when the pair has no exclude prefix).
@@ -243,13 +244,33 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 		return 0, err
 	}
 
+	// Render optional previews from the final clear rendition. Only move
+	// complete tracks into the upload tree. Preview errors must never
+	// tombstone an otherwise playable source.
+	var track *TrickplayTrack
+	if a.cfg.Trickplay {
+		out := filepath.Join(tempDir, "previews")
+		track, err = renderTrickplay(ctx, localHLSGetter(outputDir), out, a.cfg.TrickplayIntervalSeconds)
+		if err == nil {
+			err = os.Rename(out, filepath.Join(outputDir, "trickplay"))
+		}
+		if err != nil {
+			track = nil
+			a.logger.Error("trickplay failed; publishing without previews", Fields{"contentId": contentID, "error": err.Error()})
+		}
+	}
+
 	// 11. Upload HLS tree.
 	encryption, err := a.pair.hls.prepareOutput(ctx, contentID, outputDir)
 	if err != nil {
 		return 0, err
 	}
 	maintenance := keyTool{client: a.destClient, bucket: dest}
-	md := OutputMetadata{Encryption: encryption, ContentID: contentID, EncoderVersion: Version, EncodedAt: nowISO(), Source: sourceMetadata(probe), Ladder: ladder, PerceptualMatches: MetadataMatches(matches), AutoCrop: autoCrop, ToneMapped: toneMap != ""}
+	md := OutputMetadata{
+		Trickplay: track, Encryption: encryption, ContentID: contentID,
+		EncoderVersion: Version, EncodedAt: nowISO(), Source: sourceMetadata(probe),
+		Ladder: ladder, PerceptualMatches: MetadataMatches(matches), AutoCrop: autoCrop, ToneMapped: toneMap != "",
+	}
 	var publish *publishIntent
 	if a.pair.hls.enabled {
 		publish, err = maintenance.stageEncode(ctx, outputDir, &md, exists)

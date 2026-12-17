@@ -275,10 +275,32 @@ The retirement queue holds old objects through that deadline and rechecks the
 active tree before removing media followed by envelopes. Normal last-source
 cleanup still removes the entire content prefix, including its keys.
 
+## 6e. Seek previews (TRICKPLAY)
+
+With `TRICKPLAY=true`, sample the lowest-resolution published rendition
+before encryption. This keeps the crop, rotation and SDR conversion of
+the picture the player displays. The interval is the larger of
+`TRICKPLAY_INTERVAL_SECONDS` (default 2) and the duration in seconds divided
+by 1,000, rounded up. The playback duration is the sum of EXTINF values
+rounded to milliseconds. Upload JPEG sheets before the WebVTT track, then
+the master playlist. Only a complete track gets a `metadata.json` pointer.
+A rendering error is logged and the encode proceeds without previews.
+The [player contract](docs/INTEGRATION.md#seek-previews) describes the files.
+
+With `TRICKPLAY_BACKFILL=true` as well, use the scene backfill's deduplicated
+mapping hits and the remaining sweep budget. Under the content lease,
+recheck that metadata exists and lacks a pointer. Stream the published
+rendition through the same reader as frame extraction, including decryption
+when needed. Write only the sheets, VTT and updated metadata. Attempt at
+most `TRICKPLAY_BACKFILL_MAX_PER_RUN` (default 5) per sweep. Log failures for
+retry on a later sweep. A re-encode with previews disabled drops the
+pointer. All preview files, including any unused sheets, are covered by
+the usual last-reference cleanup of the content prefix.
+
 ## 7. Concurrency contract
 
 - **At most one runner per (endpoint, dest bucket) pair** is permitted at a time, enforced by the global lock at `.transcoder.lock`.
-- **Per-video leases** at `by-id/<contentId>/.processing` are redundant under the v1 single-runner global lock but are written and respected anyway. This keeps the data layout forward-compatible with a future `MAX_CONCURRENCY > 1`. The lease body's `purpose` is `transcode` (new encodes and re-encodes) or `scene-analysis` (the backfill); the frame worker reads it but never takes the lease (§6b).
+- **Per-video leases** at `by-id/<contentId>/.processing` are redundant under the v1 single-runner global lock but are written and respected anyway. This keeps the data layout forward-compatible with a future `MAX_CONCURRENCY > 1`. The lease body's `purpose` is `transcode` (new encodes and re-encodes) or `scene-analysis` / `trickplay` (backfills); the frame worker reads it but never takes the lease (§6b).
 - **Cron tick collisions are safe.** A late tick that overlaps an in-progress run sees the global lock and exits cleanly without writing anything.
 - **Crash recovery** is bounded by `lockTtlSeconds` (default `MAX_RUNTIME × 1.5`). After that window, the next tick reclaims the stale lock.
 

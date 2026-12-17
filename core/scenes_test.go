@@ -398,7 +398,7 @@ func TestSceneBackfillSkipsReplacedSourcesAndRespectsTheLimit(t *testing.T) {
 	}
 }
 
-func newSceneBackfillWith(candidates []sceneBackfillCandidate) *sceneBackfill {
+func newSceneBackfillWith(candidates []backfillCandidate) *analysisBackfill {
 	b := newSceneBackfill(5)
 	b.candidates = candidates
 	return b

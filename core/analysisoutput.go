@@ -38,13 +38,17 @@ func (w *analysisWriter) Write(p []byte) (int, error) {
 }
 
 func runAnalysis(ctx context.Context, tool string, args []string, output io.Writer, limit int) ([]byte, error) {
+	return runAnalysisInput(ctx, tool, args, nil, output, limit)
+}
+
+func runAnalysisInput(ctx context.Context, tool string, args []string, input io.Reader, output io.Writer, limit int) ([]byte, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var log bytes.Buffer
 	stdout := &analysisWriter{dst: output, remaining: limit, cancel: cancel}
 	stderr := &analysisWriter{dst: &log, remaining: maxAnalysisLog, cancel: cancel}
 	cmd := exec.CommandContext(ctx, tool, args...)
-	cmd.Stdout, cmd.Stderr = stdout, stderr
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = input, stdout, stderr
 	err := cmd.Run()
 	if stdout.exceeded || stderr.exceeded {
 		return nil, fmt.Errorf("analysis output limit exceeded")

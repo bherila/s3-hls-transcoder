@@ -106,7 +106,7 @@ func outputGeneration(ctx context.Context, client *s3.Client, bucket, contentID 
 	if err != nil {
 		return "", false, err
 	}
-	if lease != nil && lease.live(time.Now()) && lease.Purpose != LeasePurposeSceneAnalysis {
+	if lease != nil && lease.live(time.Now()) && lease.Purpose != LeasePurposeSceneAnalysis && lease.Purpose != LeasePurposeTrickplay {
 		return "", true, nil
 	}
 	md, err := ReadMetadata(ctx, client, bucket, contentID)

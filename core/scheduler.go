@@ -61,9 +61,12 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 	}
 	*nextPair = resume
 	pairs := make([]scheduledPair, len(cfg.Pairs))
-	var backfill *sceneBackfill
+	var scenes, previews *analysisBackfill
 	if !images && cfg.SceneBackfill && cfg.SceneBackfillMaxPerRun > 0 {
-		backfill = newSceneBackfill(cfg.SceneBackfillMaxPerRun)
+		scenes = newSceneBackfill(cfg.SceneBackfillMaxPerRun)
+	}
+	if !images && cfg.Trickplay && cfg.TrickplayBackfill && cfg.TrickplayBackfillMaxPerRun > 0 {
+		previews = newTrickplayBackfill(cfg.TrickplayBackfillMaxPerRun)
 	}
 	// Cleanup must have a live context even after the shared deadline or SIGTERM.
 	defer func() {
@@ -74,7 +77,7 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 			"processed": sum.Processed, "cached": sum.Cached, "deduped": sum.Deduped,
 			"busy": sum.Busy, "errored": sum.Errored, "failed": sum.Failed,
 			"durationMs": sum.DurationMs, "pairsProcessed": sum.PairsProcessed, "totalPairs": sum.TotalPairs,
-			"scenesBackfilled": sum.ScenesBackfilled, "interrupted": ctx.Err() != nil,
+			"scenesBackfilled": sum.ScenesBackfilled, "trickplayBackfilled": sum.TrickplayBackfilled, "interrupted": ctx.Err() != nil,
 		}
 		if anyExclusion(cfg.Pairs) {
 			fields["excluded"] = sum.Excluded
@@ -111,8 +114,10 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 					sourceClient: NewS3Client(pair.Source), destClient: NewS3Client(pair.Dest),
 					lockTTLSeconds: ComputeLockTTLSeconds(cfg.MaxRuntimeSeconds, cfg.LockTTLMultiplier),
 				}
-				if backfill != nil {
-					p.args.noteCached = backfill.noter(i, pair.Dest)
+				if scenes != nil {
+					p.args.noteCached = scenes.noter(i, pair.Dest)
+				} else if previews != nil {
+					p.args.noteCached = previews.noter(i, pair.Dest)
 				}
 				lock, err := AcquireLock(ctx, AcquireOptions{
 					Client: p.args.destClient, Bucket: pair.Dest.Bucket, Platform: cfg.Platform,
@@ -262,9 +267,15 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 		}
 	}
 	// Every sweep has finished and the pair locks are still held: spend any
-	// remaining budget on scene-analysis backfill.
-	if backfill != nil && ctx.Err() == nil {
-		sum.ScenesBackfilled = backfill.run(ctx, pairs)
+	// remaining budget on analysis backfill. Both jobs share candidates.
+	if scenes != nil && ctx.Err() == nil {
+		sum.ScenesBackfilled = scenes.run(ctx, pairs)
+	}
+	if previews != nil && ctx.Err() == nil {
+		if scenes != nil {
+			previews.candidates = scenes.candidates
+		}
+		sum.TrickplayBackfilled = previews.run(ctx, pairs)
 	}
 	return sum
 }

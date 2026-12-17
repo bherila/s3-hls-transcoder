@@ -692,6 +692,44 @@ is on, every run reads each cached content's `metadata.json`.
 | `SCENE_BACKFILL`             | `false` | Analyse previously encoded content     |
 | `SCENE_BACKFILL_MAX_PER_RUN` | `5`     | Backfill contents per run              |
 
+### Seek previews
+
+With `TRICKPLAY=true`, look for this optional field in `metadata.json`.
+Without it, use the normal controls and skip all preview requests.
+
+```json
+{
+  "trickplay": {
+    "vtt": "trickplay/thumbnails.vtt",
+    "interval": 2,
+    "tileWidth": 160,
+    "tileHeight": 90
+  }
+}
+```
+
+Resolve the VTT relative to `by-id/<contentId>/`. The track covers the
+rendition from zero to its final millisecond with at most 1,000 cues.
+Each payload names a JPEG relative to the VTT and a rectangle in pixels.
+For example, the second cue of a landscape clip might be
+
+```text
+00:00:02.000 --> 00:00:04.000
+sprite-0.jpg#xywh=160,0,160,90
+```
+
+Sheets start at index 0 and contain 10 columns by 10 rows, filled left
+to right. Tiles fit within 160 × 320 pixels with even dimensions. The
+metadata interval is in seconds. The last cue may be shorter.
+
+Treat both track and sprites as private media. Like scene thumbnails,
+they are **unencrypted even on AES-128 outputs**. Apply the same access
+checks as playback. Resolve rewritten sprite links through your playback
+proxy and keep the `#xywh` fragment. Revalidate preview files on re-encode.
+Existing videos can get previews without a re-encode by also setting
+`TRICKPLAY_BACKFILL=true`. Check `trickplayBackfilled` and errors in
+worker logs, then disable the backfill when complete to avoid extra reads.
+
 ### Frame extraction (`cmd/framegrabber`)
 
 A sibling worker, set up like `cmd/imagehasher`, that extracts one exact frame
