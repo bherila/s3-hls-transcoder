@@ -47,7 +47,7 @@ func uploadTier(rel string) int {
 		return -1
 	case rel == "master.m3u8":
 		return 2
-	case strings.HasSuffix(rel, ".m3u8"):
+	case strings.HasSuffix(rel, ".m3u8"), strings.HasSuffix(rel, ".vtt"):
 		return 1
 	default:
 		return 0

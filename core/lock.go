@@ -35,6 +35,7 @@ type LockBody struct {
 const (
 	LeasePurposeTranscode     = "transcode"
 	LeasePurposeSceneAnalysis = "scene-analysis"
+	LeasePurposeTrickplay     = "trickplay"
 )
 
 // live reports whether a lock body is still within its TTL.

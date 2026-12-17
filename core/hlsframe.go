@@ -199,18 +199,15 @@ type FrameResult struct {
 	FullPath, ThumbPath string
 }
 
-// topRendition is the highest-resolution rendition of a published tree, with
-// its init segment and first segment already fetched.
-type topRendition struct {
-	media     hlsMedia
-	fetch     func(rel string) ([]byte, error)
-	initBody  []byte
-	firstBody []byte
-	// firstPath is the init segment plus the first segment, as one file.
-	firstPath string
+type hlsRendition struct {
+	variant hlsVariant
+	media   hlsMedia
+	fetch   func(rel string) ([]byte, error)
 }
 
-func loadTopRendition(ctx context.Context, get hlsObjectGetter, workDir string) (*topRendition, error) {
+// loadRendition resolves all reads under the same content prefix. The getter
+// sees the playlist before any media, so it can bind the right decryption key.
+func loadRendition(ctx context.Context, get hlsObjectGetter, choose func([]hlsVariant) (hlsVariant, bool)) (*hlsRendition, error) {
 	masterBody, err := get(ctx, "master.m3u8")
 	if err != nil {
 		return nil, err
@@ -218,7 +215,7 @@ func loadTopRendition(ctx context.Context, get hlsObjectGetter, workDir string) 
 	if masterBody == nil {
 		return nil, unavailable("no master playlist")
 	}
-	variant, ok := bestVariant(parseMasterPlaylist(masterBody))
+	variant, ok := choose(parseMasterPlaylist(masterBody))
 	if !ok {
 		return nil, unavailable("master playlist lists no variants")
 	}
@@ -238,7 +235,7 @@ func loadTopRendition(ctx context.Context, get hlsObjectGetter, workDir string) 
 		return nil, unavailable("media playlist %s has no init map or segments", mediaRel)
 	}
 
-	r := &topRendition{media: media}
+	r := &hlsRendition{variant: variant, media: media}
 	r.fetch = func(rel string) ([]byte, error) {
 		resolved, err := resolveHLSURI(mediaRel, rel)
 		if err != nil {
@@ -253,10 +250,27 @@ func loadTopRendition(ctx context.Context, get hlsObjectGetter, workDir string) 
 		}
 		return body, nil
 	}
-	if r.initBody, err = r.fetch(media.initURI); err != nil {
+	return r, nil
+}
+
+// topRendition holds the highest-resolution rendition with its init and
+// first segment already fetched.
+type topRendition struct {
+	*hlsRendition
+	initBody, firstBody []byte
+	firstPath           string
+}
+
+func loadTopRendition(ctx context.Context, get hlsObjectGetter, workDir string) (*topRendition, error) {
+	stream, err := loadRendition(ctx, get, bestVariant)
+	if err != nil {
 		return nil, err
 	}
-	if r.firstBody, err = r.fetch(media.segments[0].uri); err != nil {
+	r := &topRendition{hlsRendition: stream}
+	if r.initBody, err = r.fetch(r.media.initURI); err != nil {
+		return nil, err
+	}
+	if r.firstBody, err = r.fetch(r.media.segments[0].uri); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(workDir, 0o755); err != nil {
