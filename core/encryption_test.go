@@ -8,8 +8,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testHLSKeys() hlsKeys {
@@ -63,6 +65,9 @@ func TestHLSEncryptionConfig(t *testing.T) {
 		t.Fatalf("bad cascade: %v", err)
 	}
 	for _, bad := range []string{"bucket:" + key, "UPPER:" + key, "test:123", "test:" + key + ",test:" + key, "test:" + key + "\n"} {
+		if err := RunHLSKeys(context.Background(), []string{"check", "--keks", "bucket:" + key + "," + bad}); err == nil || strings.Contains(err.Error(), key) {
+			t.Fatal("invalid --keks accepted or echoed")
+		}
 		t.Setenv("HLS_KEKS", bad)
 		if _, err := LoadConfig(PlatformLocal); err == nil || strings.Contains(err.Error(), key) {
 			t.Fatal("invalid KEK accepted or echoed")
@@ -94,7 +99,19 @@ func TestEncryptedFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := json.Marshal(OutputMetadata{ContentID: id, Encryption: md, Ladder: ladder, EncoderVersion: Version, EncodedAt: nowISO()})
+	f := &cleanupS3Fake{}
+	client := newCleanupS3Client(t, f)
+	old := OutputMetadata{ContentID: id, EncoderVersion: "old"}
+	f.put("dest", MetadataKey(id), old)
+	f.put("dest", MasterPlaylistKey(id), "old")
+	const oldPath = "120p/seg_old_00000.m4s"
+	f.put("dest", ByIDPrefix(id)+oldPath, "old")
+	tool := keyTool{client: client, bucket: "dest"}
+	output := OutputMetadata{ContentID: id, Encryption: md, Ladder: ladder, EncoderVersion: Version, EncodedAt: nowISO()}
+	if _, err := tool.stageEncode(ctx, dir, &output, true); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(output)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,9 +166,30 @@ func TestEncryptedFixture(t *testing.T) {
 	if _, err = HLSPlaybackLead(ctx, get, t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
-	f := &cleanupS3Fake{}
-	client := newCleanupS3Client(t, f)
+	// A worker crashed after switching master but before updating metadata.
+	// A fresh pass must repair this even if its cursor skips the source.
 	seedHLS(t, f, "dest", id, dir)
+	f.put("dest", MetadataKey(id), old)
+	fresh := keyTool{client: client, bucket: "dest"}
+	if err := fresh.recoverPending(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var repaired OutputMetadata
+	mustDecodeFake(t, f, "dest", MetadataKey(id), &repaired)
+	if repaired.Encryption == nil || *repaired.Encryption != *md || f.has("dest", intentKey(id)) {
+		t.Fatal("worker metadata recovery failed")
+	}
+	marker := retirePrefix + id + ".json"
+	var first, merged retiredMedia
+	mustDecodeFake(t, f, "dest", marker, &first)
+	const other = "240p/init_old.mp4"
+	if err := fresh.retire(ctx, id, []string{other}, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	mustDecodeFake(t, f, "dest", marker, &merged)
+	if !merged.After.Equal(first.After) || !slices.Contains(merged.Objects, oldPath) || !slices.Contains(merged.Objects, other) {
+		t.Fatal("overlapping retirement shortened grace or dropped media")
+	}
 	a := pairArgs{destClient: client, pair: BucketPair{Dest: BucketConfig{Bucket: "dest"}, hls: keys}}
 	if _, err = HLSPlaybackLead(ctx, bucketHLSGetter(a, id), t.TempDir()); err != nil {
 		t.Fatal(err)

@@ -106,7 +106,7 @@ func TestHLSKeysMaintenance(t *testing.T) {
 	// Failure after publishing the master must finish the same generation on retry.
 	inject(MetadataKey(id))
 	run(true, "encrypt-existing")
-	if !fake.has("dest", prefix+intentFile) {
+	if !fake.has("dest", intentKey(id)) {
 		t.Fatal("missing recovery record")
 	}
 	encryptedMaster := read("master.m3u8")

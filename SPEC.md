@@ -264,11 +264,14 @@ use the key specified in the actual rendition playlist. A missing KEK or
 failed unwrap fails the read and leaves a frame request retryable.
 
 The [hlskeys tool](docs/HLS_ENCRYPTION.md) transforms existing media with
-freshly tagged filenames under the pair lock and per-content lease. On a
-retry, a pending publish record identifies the master by SHA-256. A switch
+freshly tagged filenames under the pair lock and per-content lease. Both
+encrypted worker encodes and maintenance conversions stage a pending
+publish record identifying the master by SHA-256. A worker recovers pending
+records before processing its source cursor, even on a cache hit. A switch
 that reached the bucket finishes its metadata change. Otherwise the staged
 objects are queued for retirement and a fresh generation can be attempted.
-The retirement queue holds old objects for a grace period and rechecks the
+Overlapping retirements for a video keep the latest grace deadline.
+The retirement queue holds old objects through that deadline and rechecks the
 active tree before removing media followed by envelopes. Normal last-source
 cleanup still removes the entire content prefix, including its keys.
 

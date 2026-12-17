@@ -53,6 +53,6 @@ Container images are published by `docker-publish.yml` (transcoder and frame gra
 
 Run `HLS_FIXTURE_DIR=/path/to/empty/scratch go test ./core -run '^TestEncryptedFixture$' -count=1`
 to export the synthetic two-rendition fixture. In Vora run
-`HLS_FIXTURE_DIR=/path/to/empty/scratch vendor/bin/phpunit tests/interop/GoHlsOutputTest.php`.
+`HLS_FIXTURE_DIR=/path/to/empty/scratch vendor/bin/phpunit tests/Interop/GoHlsOutputTest.php`.
 This calls the application's read-only verifier on real Go-encrypted output.
 No bucket access or deployment keys are needed.

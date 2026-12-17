@@ -197,6 +197,9 @@ func (t *keyTool) run(parent context.Context, runtime, ttl float64) error {
 			return errors.New("destination lock is held")
 		}
 		defer releaseAfterRun(lock)
+		if err = t.recoverPending(ctx); err != nil {
+			return err
+		}
 		if err = t.reap(ctx); err != nil {
 			return err
 		}
@@ -288,9 +291,6 @@ func (t *keyTool) output(ctx context.Context, id string, lockOpts AcquireOptions
 			return "", errors.New("output lease is held")
 		}
 		defer releaseAfterRun(lease)
-		if err = t.recoverPublish(ctx, id); err != nil {
-			return "", err
-		}
 	}
 	md, err := ReadMetadata(ctx, t.client, t.bucket, id)
 	if err != nil {

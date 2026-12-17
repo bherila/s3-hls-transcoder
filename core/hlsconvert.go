@@ -7,8 +7,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -198,6 +201,9 @@ func rewriteVariant(v variantTree, out renditionCipher, names map[string]string)
 // A generation is reachable only when master changes. A durable intent
 // permits recovery on either side of that PUT, including a lost response.
 type publishIntent struct {
+	// Encodes replace all metadata. A byte-only maintenance operation
+	// preserves existing metadata and updates just its encryption field.
+	Output     *OutputMetadata    `json:"output,omitempty"`
 	MasterHash string             `json:"masterHash"`
 	Next       EncryptionMetadata `json:"next"`
 	Staged     []string           `json:"staged"`
@@ -205,7 +211,10 @@ type publishIntent struct {
 	Grace      time.Duration      `json:"grace"`
 }
 
-const intentFile = ".hlskeys.pending.json"
+const intentPrefix = ".hlskeys/pending/"
+
+func intentKey(id string) string { return intentPrefix + id + ".json" }
+
 const retirePrefix = ".hlskeys/retire/"
 
 type retiredMedia struct {
@@ -278,15 +287,9 @@ func (t *keyTool) convert(ctx context.Context, id string, md *OutputMetadata) er
 		playlists[rel] = rewriteVariant(v, r, names)
 		intent.Staged = append(intent.Staged, rel)
 	}
-	lines := strings.Split(string(master), "\n")
-	for i, l := range lines {
-		if next := variants[strings.TrimSpace(l)]; next != "" {
-			lines[i] = next
-		}
-	}
-	nextMaster := []byte(strings.Join(lines, "\n"))
+	nextMaster := rewriteMaster(master, variants)
 	intent.MasterHash = fmt.Sprintf("%x", sha256.Sum256(nextMaster))
-	if err = putJSONObject(ctx, t.client, t.bucket, prefix+intentFile, intent); err != nil {
+	if err = putJSONObject(ctx, t.client, t.bucket, intentKey(id), intent); err != nil {
 		return err
 	}
 	if output.id != "" {
@@ -308,16 +311,34 @@ func (t *keyTool) convert(ctx context.Context, id string, md *OutputMetadata) er
 	return t.finishPublish(ctx, id, &intent)
 }
 
+// Recovery is independent of source cursors and mapping cache hits. Both
+// writers drain this private index under the global lock before proceeding.
+func (t *keyTool) recoverPending(ctx context.Context) error {
+	for obj, err := range ScanSource(ctx, t.client, t.bucket, ScanOptions{Prefix: intentPrefix, Filter: func(k string) bool { return strings.HasSuffix(k, ".json") }}) {
+		if err != nil {
+			return err
+		}
+		id := strings.TrimSuffix(strings.TrimPrefix(obj.Key, intentPrefix), ".json")
+		if !contentPattern.MatchString(id) {
+			return errors.New("invalid pending HLS content id")
+		}
+		if err = t.recoverPublish(ctx, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (t *keyTool) recoverPublish(ctx context.Context, id string) error {
-	pending, err := getJSONObject[publishIntent](ctx, t.client, t.bucket, ByIDPrefix(id)+intentFile)
+	pending, err := getJSONObject[publishIntent](ctx, t.client, t.bucket, intentKey(id))
 	if err != nil || pending == nil {
 		return err
 	}
-	master, err := t.get(ctx, MasterPlaylistKey(id))
+	master, err := getObjectBytes(ctx, t.client, t.bucket, MasterPlaylistKey(id))
 	if err != nil {
 		return err
 	}
-	if fmt.Sprintf("%x", sha256.Sum256(master)) == pending.MasterHash {
+	if master != nil && fmt.Sprintf("%x", sha256.Sum256(master)) == pending.MasterHash {
 		return t.finishPublish(ctx, id, pending)
 	}
 	// Either the switch never happened, or a newer encode superseded it.
@@ -326,7 +347,14 @@ func (t *keyTool) recoverPublish(ctx context.Context, id string) error {
 }
 
 func (t *keyTool) finishPublish(ctx context.Context, id string, p *publishIntent) error {
-	if err := t.writeEncryption(ctx, id, &p.Next); err != nil {
+	if p.Output != nil {
+		if p.Output.ContentID != id {
+			return errors.New("pending HLS metadata does not match content")
+		}
+		if err := WriteMetadata(ctx, t.client, t.bucket, *p.Output); err != nil {
+			return err
+		}
+	} else if err := t.writeEncryption(ctx, id, &p.Next); err != nil {
 		return err
 	}
 	return t.retire(ctx, id, p.Previous, p.Grace)
@@ -337,11 +365,31 @@ func (t *keyTool) retire(ctx context.Context, id string, obsolete []string, grac
 		return errors.New("invalid retirement grace")
 	}
 	batch := retiredMedia{id, time.Now().UTC().Add(grace), obsolete}
-	marker := fmt.Sprintf("%s%020d-%s.json", retirePrefix, batch.After.Unix(), randomHex(8))
+	// A short rollback window cannot cut short a previously issued grace
+	// period. The lock serializes merging all pending retirements for an id.
+	marker := retirePrefix + id + ".json"
+	if len(obsolete) == 0 {
+		return t.remove(ctx, intentKey(id))
+	}
+	old, err := getJSONObject[retiredMedia](ctx, t.client, t.bucket, marker)
+	if err != nil {
+		return err
+	}
+	if old != nil {
+		if old.ContentID != id {
+			return errors.New("invalid HLS retirement marker")
+		}
+		if old.After.After(batch.After) {
+			batch.After = old.After
+		}
+		batch.Objects = append(batch.Objects, old.Objects...)
+		slices.Sort(batch.Objects)
+		batch.Objects = slices.Compact(batch.Objects)
+	}
 	if err := putJSONObject(ctx, t.client, t.bucket, marker, batch); err != nil {
 		return err
 	}
-	return t.remove(ctx, ByIDPrefix(id)+intentFile)
+	return t.remove(ctx, intentKey(id))
 }
 
 // Caller holds the destination lock. Always re-check the current master:
@@ -377,12 +425,12 @@ func (t *keyTool) reap(ctx context.Context) error {
 func (t *keyTool) deleteRetired(ctx context.Context, b retiredMedia) error {
 	id := b.ContentID
 	master, err := getObjectBytes(ctx, t.client, t.bucket, MasterPlaylistKey(id))
-	if err != nil || master == nil {
+	if err != nil {
 		return err
-	} // full-tree GC already reclaimed this output
+	}
 	live := map[string]bool{}
 	variants := parseMasterPlaylist(master)
-	if len(variants) == 0 {
+	if master != nil && len(variants) == 0 {
 		return errors.New("cannot retire objects without a readable master")
 	}
 	for _, v := range variants {
@@ -442,4 +490,56 @@ func (t *keyTool) deleteBatch(ctx context.Context, obsolete []types.ObjectIdenti
 		obsolete = obsolete[n:]
 	}
 	return nil
+}
+
+// Stage a worker encode under unique playlist names too. Even identical
+// ladders now have distinct master bytes, so recovery can tell whether
+// the master PUT committed without depending on a successful response.
+func (t *keyTool) stageEncode(ctx context.Context, dir string, md *OutputMetadata, existing bool) (*publishIntent, error) {
+	id := md.ContentID
+	p := &publishIntent{Output: md, Grace: 2 * time.Hour}
+	get := localHLSGetter(dir)
+	master, err := get(ctx, "master.m3u8")
+	if err != nil {
+		return nil, err
+	}
+	if existing {
+		p.Previous, err = t.superseded(ctx, ByIDPrefix(id))
+		if err != nil {
+			return nil, err
+		}
+	}
+	variants := map[string]string{}
+	for _, v := range parseMasterPlaylist(master) {
+		rel := path.Join(path.Dir(v.uri), "index_"+md.Encryption.DK+".m3u8")
+		playlist, err := get(ctx, v.uri)
+		if err != nil {
+			return nil, err
+		}
+		for _, uri := range parseMediaPlaylist(playlist).paths() {
+			p.Staged = append(p.Staged, path.Join(path.Dir(v.uri), uri))
+		}
+		if err = os.Rename(filepath.Join(dir, v.uri), filepath.Join(dir, rel)); err != nil {
+			return nil, err
+		}
+		variants[v.uri] = rel
+		p.Staged = append(p.Staged, rel)
+	}
+	p.Staged = append(p.Staged, "keys/"+md.Encryption.DK+".json")
+	next := rewriteMaster(master, variants)
+	if err = os.WriteFile(filepath.Join(dir, "master.m3u8"), next, 0644); err != nil {
+		return nil, err
+	}
+	p.MasterHash = fmt.Sprintf("%x", sha256.Sum256(next))
+	return p, putJSONObject(ctx, t.client, t.bucket, intentKey(id), p)
+}
+
+func rewriteMaster(master []byte, variants map[string]string) []byte {
+	lines := strings.Split(string(master), "\n")
+	for i, l := range lines {
+		if next := variants[strings.TrimSpace(l)]; next != "" {
+			lines[i] = next
+		}
+	}
+	return []byte(strings.Join(lines, "\n"))
 }

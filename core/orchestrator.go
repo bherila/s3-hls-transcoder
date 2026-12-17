@@ -249,21 +249,16 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 		return 0, err
 	}
 	maintenance := keyTool{client: a.destClient, bucket: dest}
-	var obsolete []string
-	if exists && a.pair.hls.enabled {
-		obsolete, err = maintenance.superseded(ctx, ByIDPrefix(contentID))
+	md := OutputMetadata{Encryption: encryption, ContentID: contentID, EncoderVersion: Version, EncodedAt: nowISO(), Source: sourceMetadata(probe), Ladder: ladder, PerceptualMatches: MetadataMatches(matches), AutoCrop: autoCrop, ToneMapped: toneMap != ""}
+	var publish *publishIntent
+	if a.pair.hls.enabled {
+		publish, err = maintenance.stageEncode(ctx, outputDir, &md, exists)
 		if err != nil {
 			return 0, err
 		}
 	}
 	if _, err := UploadDirectory(ctx, a.destClient, dest, ByIDPrefix(contentID), outputDir, 8); err != nil {
 		return 0, err
-	}
-
-	if len(obsolete) > 0 {
-		if err = maintenance.retire(ctx, contentID, obsolete, 2*time.Hour); err != nil {
-			return 0, err
-		}
 	}
 
 	// 12. Fingerprint blob + index.
@@ -276,8 +271,11 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	}
 
 	// 13. Metadata + mapping.
-	md := OutputMetadata{Encryption: encryption, ContentID: contentID, EncoderVersion: Version, EncodedAt: nowISO(), Source: sourceMetadata(probe), Ladder: ladder, PerceptualMatches: MetadataMatches(matches), AutoCrop: autoCrop, ToneMapped: toneMap != ""}
-	if err := WriteMetadata(ctx, a.destClient, dest, md); err != nil {
+	if publish != nil {
+		if err = maintenance.finishPublish(ctx, contentID, publish); err != nil {
+			return 0, err
+		}
+	} else if err := WriteMetadata(ctx, a.destClient, dest, md); err != nil {
 		return 0, err
 	}
 	// A re-encode overwrites content other keys may already reference, so the
