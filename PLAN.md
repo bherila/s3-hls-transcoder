@@ -20,7 +20,7 @@ A Go library (`core/`) plus three thin worker entrypoints (`cmd/transcoder`, `cm
 
 ## Tech choices
 
-- **Go 1.24+**, one static binary per worker.
+- **Go 1.27+**, one static binary per worker.
 - **Native ffmpeg binary** (not ffmpeg.wasm — see Decision log), spawned directly; ImageMagick and the PDQ hasher for images.
 - **AWS SDK for Go v2** — works uniformly against R2, S3, MinIO, etc.
 - **HLS with fMP4/CMAF segments** — universal device support; DASH-compatible later if needed.

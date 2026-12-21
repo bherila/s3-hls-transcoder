@@ -26,7 +26,7 @@ jobs:
     outputs:
       code: ${{ steps.filter.outputs.code }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -55,11 +55,11 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
-          go-version: "1.24"
+          go-version: "1.27"
           cache: true
 
       - name: gofmt
@@ -81,3 +81,32 @@ jobs:
         env:
           REQUIRE_FFMPEG: "1"
           REQUIRE_IMAGEMAGICK: "1"
+
+  # The publish workflows only run on main, so build both images here first.
+  # The build job tests with Ubuntu's ffmpeg; this one runs the same tests with
+  # the ffmpeg the transcoder image ships, so a base-image bump is covered.
+  images:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+          cache: true
+
+      - name: Build the transcoder image
+        run: docker build -t transcoder-check .
+
+      - name: Test with the image's ffmpeg
+        run: |
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/core.test" ./core
+          docker run --rm --entrypoint ffmpeg transcoder-check -version
+          docker run --rm -e REQUIRE_FFMPEG=1 \
+            -v "$RUNNER_TEMP/core.test:/core.test:ro" \
+            --entrypoint /core.test transcoder-check
+
+      - name: Build the imagehasher image
+        run: docker build -f Dockerfile.imagehasher -t imagehasher-check .

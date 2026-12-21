@@ -46,6 +46,7 @@ All tests live in `core/` next to the code. No live buckets are used: S3 behavio
 | Job     | Runs                                                                                                  |
 | ------- | ----------------------------------------------------------------------------------------------------- |
 | `build` | `gofmt`, `go vet`, `go build`, installs ffmpeg and ImageMagick, `go test ./... -race` with both `REQUIRE_*` set |
+| `images` | builds both Docker images (nothing is pushed) and runs the `core` tests with the transcoder image's own ffmpeg |
 
 Container images are published by `docker-publish.yml` (transcoder and frame grabber) and `docker-publish-imagehasher.yml`.
 
