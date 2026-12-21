@@ -6,7 +6,7 @@ Project: HLS video transcoder for S3-compatible buckets. Read **[PLAN.md](./PLAN
 
 ## Stack
 
-- Go 1.24+. All logic is in `core/`; `cmd/` holds the thin worker entrypoints (`transcoder`, `framegrabber`, `imagehasher`).
+- Go 1.27+. All logic is in `core/`; `cmd/` holds the thin worker entrypoints (`transcoder`, `framegrabber`, `imagehasher`).
 - ffmpeg as a native binary, spawned directly. ImageMagick and the PDQ hasher for images.
 - AWS SDK for Go v2 for both source and destination — works against R2, S3, MinIO.
 - Standard `testing` package. `gofmt`, `go vet` and `go test ./... -race` must pass.

@@ -1,7 +1,7 @@
 # Static Go binary that shells out to a pinned alpine ffmpeg. The orchestration
 # is pure Go (CGO_ENABLED=0 → portable across any Linux host); ffmpeg does the
 # transcoding. Multi-arch capable (linux/amd64, linux/arm64) via buildx.
-FROM --platform=$BUILDPLATFORM golang:1.24 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27 AS build
 ARG TARGETOS
 ARG TARGETARCH
 WORKDIR /src
@@ -16,7 +16,7 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -trimpath -ldflags="-s -w" -o /out/hlskeys ./cmd/hlskeys
 
-FROM alpine:3.20
+FROM alpine:3.24
 RUN apk add --no-cache ffmpeg ca-certificates tini
 COPY --from=build /out/transcoder /usr/local/bin/transcoder
 # The frame worker needs the same ffmpeg; run it with

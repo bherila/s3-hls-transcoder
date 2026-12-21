@@ -42,7 +42,7 @@ Configuration is via environment variables; see [`.env.sample`](./.env.sample) f
 
 ## Prerequisites
 
-- **Go 1.24+**
+- **Go 1.27+**
 - **ffmpeg** on `PATH` for the transcoder and frame grabber (the Docker images include it)
 - An **S3-compatible source bucket** (R2, S3, MinIO, …) with at least one video, and a **separate** destination bucket. Startup rejects source/destination sharing the same endpoint + bucket name, even with disjoint configured prefixes, because output paths are bucket-global.
 
