@@ -16,7 +16,7 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -trimpath -ldflags="-s -w" -o /out/hlskeys ./cmd/hlskeys
 
-FROM alpine:3.24
+FROM alpine:3.25
 RUN apk add --no-cache ffmpeg ca-certificates tini
 COPY --from=build /out/transcoder /usr/local/bin/transcoder
 # The frame worker needs the same ffmpeg; run it with
