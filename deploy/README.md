@@ -1,8 +1,8 @@
 # Runbook: encode in a cloud
 
-This sets up an encoder on Cloudflare Containers, AWS Lambda or Azure Spot
-machines for a transcoder that already runs somewhere, including a shared host
-that only has cron. How the two work together is in
+This sets up an encoder on Cloudflare Containers, AWS Lambda, AWS Batch (Fargate
+Spot) or Azure Spot machines for a transcoder that already runs somewhere,
+including a shared host that only has cron. How the two work together is in
 [docs/CLOUD_ENCODING.md](../docs/CLOUD_ENCODING.md).
 
 > These files are tested offline only. No one has deployed them to a real account
@@ -11,16 +11,16 @@ that only has cron. How the two work together is in
 
 ## 1. Choose a provider
 
-| | [Cloudflare](#cloudflare) | [AWS Lambda](#aws-lambda) | [Azure Spot](#azure-spot) |
-| --- | --- | --- | --- |
-| **Fits** | Most videos, with the least setup | Short videos | Long videos and large batches |
-| **Longest encode** | 6 hours | **30 minutes** | 24 hours (the host's own limit) |
-| **Disk for source and output** | 20 GB as configured, 40 GB at most | 10 GB | The machine's local disk |
-| **CPU** | 4 vCPU as configured, 8 at most | 6 vCPU | 8 vCPU as configured |
-| **Start from idle** | Seconds | Seconds | 10 to 15 minutes |
-| **Can be interrupted** | Rarely | No | Yes. The encode starts over on another machine |
-| **Costs when idle** | The Workers Paid plan | Image storage | Nothing for machines |
-| **Set up with** | Wrangler | Terraform | Terraform |
+| | [Cloudflare](#cloudflare) | [AWS Lambda](#aws-lambda) | [AWS Batch](#aws-batch) | [Azure Spot](#azure-spot) |
+| --- | --- | --- | --- | --- |
+| **Fits** | Most videos, with the least setup | Short videos | Long videos | Long videos and large batches |
+| **Longest encode** | 6 hours | **30 minutes** | 24 hours (the host's own limit) | 24 hours (the host's own limit) |
+| **Disk for source and output** | 20 GB as configured, 40 GB at most | 10 GB | 100 GB as configured, 200 GB at most, less the image | The machine's local disk |
+| **CPU** | 4 vCPU as configured, 8 at most | 6 vCPU | 8 vCPU as configured, 32 at most | 8 vCPU as configured |
+| **Start from idle** | Seconds | Seconds | About a minute, if AWS has Spot capacity | 10 to 15 minutes |
+| **Can be interrupted** | Rarely | No | Yes. The encode starts over on another machine | Yes. The encode starts over on another machine |
+| **Costs when idle** | The Workers Paid plan | Image storage | Nothing | Nothing for machines |
+| **Set up with** | Wrangler | Terraform | Terraform | Terraform |
 
 Cloudflare uses its own tool because its Terraform provider has no resource for
 containers.
@@ -37,7 +37,7 @@ the attempt, and then the host has to encode it.
 2. **Bucket keys for the encoder.** Create a separate pair of keys, so they can be
    revoked alone: read-only for the source bucket, read and write for the
    destination bucket.
-3. **The settings file** all three providers use:
+3. **The settings file** all providers use:
 
    ```sh
    cp deploy/encoder.env.example.json deploy/encoder.env.json
@@ -117,6 +117,40 @@ CLOUD_ENCODE_MAX_SOURCE_BYTES=2000000000 # lower it if encodes reach the time li
 If AWS refuses the memory size, the account is limited to 3008 MB. Ask AWS to
 raise it, or set `memory_mb = 3008`, which leaves less than 2 vCPU.
 
+### AWS Batch
+
+Runs each encode in its own Fargate Spot container, for videos that are too long
+for Lambda. Needs Terraform and the AWS CLI signed in with rights to manage Batch,
+IAM, security groups and CloudWatch Logs. The image must be public. The encoder
+uses the region's default network; if you deleted it, run
+`aws ec2 create-default-vpc` first.
+
+```sh
+cd deploy/aws-batch
+cat > terraform.tfvars <<'VARS'
+region = "us-east-1"
+image  = "ghcr.io/bherila/s3-hls-transcoder:1.2.3"
+VARS
+terraform init
+terraform apply
+terraform output -raw host_env       # settings for the host; contains a secret
+```
+
+**Check the Spot quota.** New accounts can start with a low one. In the AWS console,
+open **Service Quotas**, then **AWS Fargate**, and look at **Fargate Spot vCPU
+resource count**. It must cover `vcpu` times `max_machines`, 16 by default. Below 8
+no job starts, and the host encodes the video itself after 30 minutes. Until the
+quota is raised you can set `vcpu = 4`.
+
+Add to those settings:
+
+```sh
+CLOUD_ENCODE_TIMEOUT_SECONDS=14400       # includes waiting for Spot capacity, and starting over
+```
+
+The default is an Arm machine with 8 vCPU and 16 GB of memory. With `vcpu = 16`,
+also set `memory_mb = 32768`, the least Fargate allows.
+
 ### Azure Spot
 
 Needs Terraform and the Azure CLI, signed in with rights to create resources, role
@@ -176,7 +210,8 @@ Between them the encoder logs `downloading` and `cloud encode uploaded`:
 | Provider | Logs |
 | --- | --- |
 | Cloudflare | Dashboard, **Workers & Pages**, `video-encoder`, **Logs** and **Containers** |
-| AWS | `aws logs tail /aws/lambda/video-encoder --follow` |
+| AWS Lambda | `aws logs tail /aws/lambda/video-encoder --follow` |
+| AWS Batch | `aws logs tail /aws/batch/video-encoder --follow`. Jobs that have not started are in the console under **AWS Batch**, **Jobs** |
 | Azure | Portal, the Batch account, **Jobs**, `video-encoder`, the task's `stdout.txt` and `stderr.txt` |
 
 Play the result. Then try the longest video you expect, note how long it took,
@@ -191,7 +226,7 @@ and set `CLOUD_ENCODE_MAX_SOURCE_BYTES` and `CLOUD_ENCODE_MAX_JOBS` from that.
 - Set a budget alert with the provider. What limits spending here is
   `CLOUD_ENCODE_MAX_JOBS` (encodes at once), `CLOUD_ENCODE_TIMEOUT_SECONDS` (the
   length of each), one attempt per video while the host can take over, and
-  `max_machines` on Azure. An alert only tells you; it stops nothing.
+  `max_machines` on AWS Batch and Azure. An alert only tells you; it stops nothing.
 
 ## Update to a new version
 
@@ -201,7 +236,8 @@ host, so drain first:
 1. Set `CLOUD_ENCODE_MAX_JOBS=0` on the host and wait for `pending: 0`.
 2. Update the encoder:
    - **Cloudflare**: check out the new tag, then `wrangler deploy`.
-   - **AWS**: `crane copy` the new tag, change `image_tag`, `terraform apply`.
+   - **AWS Lambda**: `crane copy` the new tag, change `image_tag`, `terraform apply`.
+   - **AWS Batch**: change `image`, `terraform apply`.
    - **Azure**: change `image`, `terraform apply`, and copy the new
      `CLOUD_ENCODE_IMAGE` to the host.
 3. Update the host to the same version and restore `CLOUD_ENCODE_MAX_JOBS`.
@@ -233,7 +269,7 @@ host, so drain first:
 | `dispatch failed: HTTP 401` or `403` | The host's keys are wrong or were replaced. For Azure, a new role assignment can take several minutes to work |
 | `dispatch failed: HTTP 404` | Wrong target. For Cloudflare, the path `/encode` is missing |
 | `dispatch failed: HTTP 502` | Cloudflare could not start the container. The Worker's log says why, usually `ENCODER_ENV` |
-| `no cloud encoder took the job` | The encoder can't start: look at its log. For Azure, check the Spot quota and the pool's resize errors |
+| `no cloud encoder took the job` | The encoder can't start: look at its log. For Azure, check the Spot quota and the pool's resize errors. For AWS Batch, a job that stays `RUNNABLE` waits for quota or Spot capacity |
 | `run the same image on both` | The two sides run different versions |
 | `this encoder's source bucket differs` or `HLS encryption settings differ` | `encoder.env.json` doesn't match the host |
 | A time limit, or `did not finish in time` | The video is too long for the provider or for `CLOUD_ENCODE_TIMEOUT_SECONDS`. Lower `CLOUD_ENCODE_MAX_SOURCE_BYTES` |
@@ -246,8 +282,10 @@ the fix with a different clip.
 ## Check changes to these files
 
 ```sh
-cd deploy/aws-lambda && terraform fmt -check && terraform init -backend=false && terraform test
-cd deploy/azure-batch && terraform fmt -check && terraform init -backend=false && terraform test
+terraform fmt -check -recursive deploy
+for module in aws-lambda aws-batch azure-batch; do
+  terraform -chdir=deploy/$module init -backend=false && terraform -chdir=deploy/$module test
+done
 node --test deploy/cloudflare/worker.test.mjs
 ```
 

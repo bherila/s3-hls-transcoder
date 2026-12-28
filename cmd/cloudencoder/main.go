@@ -4,7 +4,7 @@
 // job. See docs/CLOUD_ENCODING.md. How it gets its jobs depends on where it runs:
 //
 //   - ENCODE_PAIR and ENCODE_JOB: encode that job and exit, for a provider that
-//     starts a container per job (Cloudflare Containers, Azure Batch).
+//     starts a container per job (Cloudflare Containers, AWS Batch, Azure Batch).
 //   - in AWS Lambda: each event is a job.
 //   - otherwise: serve POST /encode on ENCODE_HTTP_ADDR (default ":8080"), one
 //     job at a time.
@@ -12,6 +12,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/signal"
 	"syscall"
@@ -19,6 +20,10 @@ import (
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/bherila/s3-hls-transcoder/core"
 )
+
+// exitInterrupted tells AWS Batch to start the job again (EX_TEMPFAIL). The
+// retry rule in deploy/aws-batch looks for it.
+const exitInterrupted = 75
 
 func main() {
 	// Azure Batch puts a task's directory on the machine's large disk, unlike /tmp.
@@ -34,6 +39,8 @@ func main() {
 	encoder := &core.CloudEncoder{
 		Config: cfg, Logger: logger,
 		WakeURL: os.Getenv("HOST_WAKE_URL"), WakeToken: os.Getenv("HOST_WAKE_TOKEN"),
+		// Both services named Batch do so when they lose a Spot machine.
+		Restarts: os.Getenv("AWS_BATCH_JOB_ID") != "" || os.Getenv("AZ_BATCH_TASK_ID") != "",
 	}
 	if os.Getenv("AWS_LAMBDA_RUNTIME_API") != "" {
 		lambda.Start(encoder.LambdaHandler) // does not return
@@ -49,6 +56,9 @@ func main() {
 			addr = ":8080"
 		}
 		err = encoder.Serve(ctx, addr, os.Getenv("ENCODE_HTTP_TOKEN"))
+	}
+	if errors.Is(err, core.ErrCloudInterrupted) {
+		os.Exit(exitInterrupted)
 	}
 	if err != nil {
 		logger.Error("cloud encoder stopped", core.Fields{"error": err.Error()})

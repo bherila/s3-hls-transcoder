@@ -22,11 +22,13 @@ FROM alpine:3.24
 RUN apk add --no-cache ffmpeg ca-certificates tini
 COPY --from=build /out/transcoder /usr/local/bin/transcoder
 # The frame worker needs the same ffmpeg; run it with
-# --entrypoint /sbin/tini <image> -- /usr/local/bin/framegrabber
+# docker run <image> /usr/local/bin/framegrabber
 COPY --from=build /out/framegrabber /usr/local/bin/framegrabber
 COPY --from=build /out/hlskeys /usr/local/bin/hlskeys
 # Encodes single videos in a cloud (docs/CLOUD_ENCODING.md); run it with
-# --entrypoint /sbin/tini <image> -- /usr/local/bin/cloudencoder
+# docker run <image> /usr/local/bin/cloudencoder
 COPY --from=build /out/cloudencoder /usr/local/bin/cloudencoder
 # tini reaps zombies and forwards SIGTERM so docker stop / k8s drains cleanly.
-ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/transcoder"]
+# The program is the command, because AWS Batch can only replace that.
+ENTRYPOINT ["/sbin/tini", "--"]
+CMD ["/usr/local/bin/transcoder"]

@@ -4,7 +4,7 @@ A transcoder can send each new video to an encoder in the cloud instead of
 encoding it on its own host. It is off by default. This document says how it
 works and what the two sides expect of each other.
 [deploy/README.md](../deploy/README.md) is the runbook for Cloudflare Containers,
-AWS Lambda and Azure Spot machines.
+AWS Lambda, AWS Batch (Fargate Spot) and Azure Spot machines.
 
 ## How the work is split
 
@@ -42,8 +42,8 @@ itself when:
 - the provider refuses the job, or no encoder takes it within 30 minutes
 - the encode fails, or reaches the provider's time limit
 - the encoder shows no sign of life for 10 minutes. Until then the provider may
-  start the job again, as Azure Batch does when it takes a Spot machine away. The
-  second encoder starts over
+  start the job again, as AWS Batch and Azure Batch do when they lose a Spot
+  machine. The second encoder starts over
 - the job expires
 
 Only failures on the host count toward a tombstone. A 429 from the provider is
@@ -75,6 +75,7 @@ encoded twice.
 | --- | --- | --- |
 | `https://…` (or `http` on a loopback address) | Any endpoint that takes the request below, such as the Cloudflare Worker | `CLOUD_ENCODE_TOKEN` |
 | `arn:aws:lambda:<region>:<account>:function:<name>` | AWS Lambda, called directly | `CLOUD_ENCODE_ACCESS_KEY_ID`, `CLOUD_ENCODE_SECRET_ACCESS_KEY` |
+| `arn:aws:batch:<region>:<account>:job-queue/<name>` | AWS Batch, called directly | The same two, and `CLOUD_ENCODE_JOB_DEFINITION` for the job definition's name |
 | `https://<account>.<region>.batch.azure.com/jobs/<job>` | Azure Batch, called directly | `CLOUD_ENCODE_TENANT_ID`, `CLOUD_ENCODE_CLIENT_ID`, `CLOUD_ENCODE_CLIENT_SECRET`, and `CLOUD_ENCODE_IMAGE` for the image to run |
 
 To turn it off, set `CLOUD_ENCODE_MAX_JOBS=0`, wait until the run summary reports
@@ -83,8 +84,9 @@ is removed are left in the bucket.
 
 ## The dispatch request
 
-Every provider gets the same two values. Lambda receives them as its event, Azure
-Batch as a task's environment, and an `https` endpoint as this request:
+Every provider gets the same two values. Lambda receives them as its event, AWS
+Batch and Azure Batch as the container's environment, and an `https` endpoint as
+this request:
 
 ```
 POST <CLOUD_ENCODE_TARGET>
@@ -108,7 +110,7 @@ It is in the transcoder image. Run the same image version on both sides: a job
 from another encoder version is refused. One program serves every provider:
 
 - **One job** (`ENCODE_PAIR` and `ENCODE_JOB` set): encodes it and exits.
-  Cloudflare Containers and Azure Batch start one container per job.
+  Cloudflare Containers, AWS Batch and Azure Batch start one container per job.
 - **AWS Lambda** (detected): each event is a job.
 - **Server** (otherwise): `POST /encode` with the body above and
   `ENCODE_HTTP_TOKEN` as the bearer token; `GET /healthz`. One job at a time, 429
@@ -116,7 +118,7 @@ from another encoder version is refused. One program serves every provider:
 
   ```sh
   docker run --rm -p 8080:8080 --env-file encoder.env \
-    --entrypoint /sbin/tini <image> -- /usr/local/bin/cloudencoder
+    <image> /usr/local/bin/cloudencoder
   ```
 
   Without `Prefer: respond-async` the response comes when the encode has ended,
@@ -135,8 +137,9 @@ encryption key differs from the host's, it refuses the job.
 Give it its own credentials: read on the source bucket, read, write and delete on
 the destination bucket. Its disk must hold the source plus its output.
 
-Stopping an encoder with SIGTERM is safe. It records the interruption and the
-host takes over.
+Stopping an encoder with SIGTERM is safe. On AWS Batch and Azure Batch it leaves the
+job open and exits with status 75, so that the provider starts it again.
+Elsewhere it records the interruption and the host takes over.
 
 ## Adding a provider
 

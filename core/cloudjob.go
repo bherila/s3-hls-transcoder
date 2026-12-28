@@ -42,7 +42,7 @@ const (
 	cloudJobMargin = time.Minute
 	// cloudRestartGrace is how long after an encoder's last sign of life the
 	// host gives up on it. Until then the provider may start the job again, as
-	// Azure Batch does when a Spot machine is taken away.
+	// AWS Batch and Azure Batch do when a Spot machine is taken away.
 	cloudRestartGrace = 10 * time.Minute
 	// cloudStartGrace is how long the host waits for an encoder to take a job.
 	// A pool of Spot machines that grows from zero needs 10 to 15 minutes.

@@ -98,7 +98,7 @@ jobs:
 
       - name: Test the Terraform modules
         run: |
-          for module in aws-lambda azure-batch; do
+          for module in aws-lambda aws-batch azure-batch; do
             terraform -chdir="deploy/$module" init -backend=false -input=false -lockfile=readonly
             terraform -chdir="deploy/$module" test
           done
