@@ -92,7 +92,7 @@ func (f *cloudFixture) encoderConfig() *Config {
 }
 
 func (f *cloudFixture) encode(job cloudDispatch) error {
-	return EncodeCloudJob(context.Background(), f.encoderConfig(), f.opts.Logger, job.Pair, job.Job)
+	return EncodeCloudJob(context.Background(), f.encoderConfig(), f.opts.Logger, job.Pair, job.Job, false)
 }
 
 func (f *cloudFixture) keys(prefix string) []string {
@@ -279,7 +279,7 @@ func TestCloudFailuresFallBackToTheHost(t *testing.T) {
 			cfg := f.encoderConfig()
 			cfg.Pairs[0].hls = hlsKeys{}
 			job := f.dispatched()[0]
-			if err := EncodeCloudJob(context.Background(), cfg, f.opts.Logger, job.Pair, job.Job); err == nil {
+			if err := EncodeCloudJob(context.Background(), cfg, f.opts.Logger, job.Pair, job.Job, false); err == nil {
 				t.Fatal("encoded in the clear for a pair that encrypts")
 			}
 		},
@@ -581,7 +581,7 @@ func TestCloudEncoderHandler(t *testing.T) {
 
 func TestCloudEncodeConfig(t *testing.T) {
 	names := []string{"TARGET", "TOKEN", "MAX_JOBS", "TIMEOUT_SECONDS", "MAX_SOURCE_BYTES", "FALLBACK", "IMAGE",
-		"ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "TENANT_ID", "CLIENT_ID", "CLIENT_SECRET"}
+		"ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "TENANT_ID", "CLIENT_ID", "CLIENT_SECRET", "JOB_DEFINITION"}
 	load := func(env map[string]string) (*CloudEncodeConfig, error) {
 		for _, k := range names {
 			t.Setenv("CLOUD_ENCODE_"+k, env[k])
@@ -594,6 +594,7 @@ func TestCloudEncodeConfig(t *testing.T) {
 	const (
 		web    = "https://encode.example.test/jobs"
 		lambda = "arn:aws:lambda:eu-west-1:123456789012:function:video-encoder"
+		queue  = "arn:aws:batch:eu-west-1:123456789012:job-queue/video-encoder"
 		batch  = "https://account.westeurope.batch.azure.com/jobs/encode"
 	)
 	c, err := load(map[string]string{"TARGET": web, "TOKEN": "t"})
@@ -607,12 +608,19 @@ func TestCloudEncodeConfig(t *testing.T) {
 	if l, ok := c.target.(*lambdaTarget); !ok || l.region != "eu-west-1" || l.endpoint != "https://lambda.eu-west-1.amazonaws.com" {
 		t.Fatalf("%+v", c.target)
 	}
+	c, err = load(map[string]string{"TARGET": queue, "ACCESS_KEY_ID": "AKID", "SECRET_ACCESS_KEY": "s", "JOB_DEFINITION": "video-encoder"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, ok := c.target.(*awsBatchTarget); !ok || b.queue != queue || b.definition != "video-encoder" || b.endpoint != "https://batch.eu-west-1.amazonaws.com" {
+		t.Fatalf("%+v", c.target)
+	}
 	azure := map[string]string{"TARGET": batch, "IMAGE": "ghcr.io/example/encoder:1", "TENANT_ID": "tenant", "CLIENT_ID": "id", "CLIENT_SECRET": "s", "FALLBACK": "none"}
 	c, err = load(azure)
 	if err != nil || !c.NoFallback {
 		t.Fatalf("%+v %v", c, err)
 	}
-	if b, ok := c.target.(*batchTarget); !ok || b.tokenURL != "https://login.microsoftonline.com/tenant/oauth2/v2.0/token" {
+	if b, ok := c.target.(*azureBatchTarget); !ok || b.tokenURL != "https://login.microsoftonline.com/tenant/oauth2/v2.0/token" {
 		t.Fatalf("%+v", c.target)
 	}
 	if _, err := load(map[string]string{"TARGET": "http://127.0.0.1:8080/encode", "TOKEN": "t", "MAX_JOBS": "0"}); err != nil {
@@ -629,6 +637,7 @@ func TestCloudEncodeConfig(t *testing.T) {
 		"no fallback, size limit":  {"TARGET": web, "TOKEN": "t", "FALLBACK": "none", "MAX_SOURCE_BYTES": "5"},
 		"no fallback, no jobs":     {"TARGET": web, "TOKEN": "t", "FALLBACK": "none", "MAX_JOBS": "0"},
 		"lambda without its key":   {"TARGET": lambda, "TOKEN": "t"},
+		"queue, no definition":     {"TARGET": queue, "ACCESS_KEY_ID": "AKID", "SECRET_ACCESS_KEY": "s"},
 		"batch without its secret": {"TARGET": batch, "TOKEN": "t"},
 		"batch account, no job":    {"TARGET": "https://account.westeurope.batch.azure.com", "IMAGE": "i", "TENANT_ID": "t", "CLIENT_ID": "c", "CLIENT_SECRET": "s"},
 	} {
@@ -742,6 +751,35 @@ func TestCloudJobRestartedAfterItsMachineWasTaken(t *testing.T) {
 	setForTest(t, &cloudLeaseTTLSeconds, 2)
 	f.claimedAgo(job.Job, time.Second)
 	if err := f.encode(job); err != nil {
+		t.Fatal(err)
+	}
+	if sum := f.run(); sum.Processed != 1 || sum.Failed != 0 || len(f.keys("dest/"+cloudJobPrefix)) != 0 {
+		t.Fatalf("summary %+v, left %v", sum, f.keys("dest/"+cloudJobPrefix))
+	}
+}
+
+func TestCloudJobInterruptedAndStartedAgain(t *testing.T) {
+	setForTest(t, &cloudLeaseTTLSeconds, 2)
+	f := newCloudFixture(t)
+	f.putBytes("src", "videos/one.mp4", smallVideo(t, "testsrc2"))
+	f.run()
+	job := f.dispatched()[0]
+	ctx, interrupt := context.WithCancel(context.Background())
+	go func() {
+		for len(f.keys("dest/"+cloudClaimKey(job.Job))) == 0 {
+			time.Sleep(time.Millisecond)
+		}
+		interrupt()
+	}()
+	e := &CloudEncoder{Config: f.encoderConfig(), Logger: f.opts.Logger, Restarts: true}
+	if err := e.Run(ctx, job.Pair, job.Job); !errors.Is(err, ErrCloudInterrupted) {
+		t.Fatalf("error %v", err)
+	}
+	// The host neither gives up nor takes the video itself.
+	if sum := f.run(); sum.Pending != 1 || sum.Processed != 0 || len(f.keys("dest/"+cloudResultKey(job.Job))) != 0 {
+		t.Fatalf("after the interruption: %+v", sum)
+	}
+	if err := e.Run(context.Background(), job.Pair, job.Job); err != nil {
 		t.Fatal(err)
 	}
 	if sum := f.run(); sum.Processed != 1 || sum.Failed != 0 || len(f.keys("dest/"+cloudJobPrefix)) != 0 {

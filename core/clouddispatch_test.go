@@ -30,11 +30,40 @@ func recordRequests(t *testing.T, status int, body string) (*httptest.Server, *[
 
 var testDispatch = cloudDispatch{Pair: "my app", Job: strings.Repeat("ab", 16)}
 
+func testAWSAPI(service, endpoint string) awsAPI {
+	return awsAPI{endpoint: endpoint, service: service, region: "eu-west-1", credentials: aws.Credentials{AccessKeyID: "AKID", SecretAccessKey: "secret"}}
+}
+
+func TestDispatchToAWSBatch(t *testing.T) {
+	server, requests, bodies := recordRequests(t, http.StatusOK, `{"jobId":"1","jobName":"encode"}`)
+	target := &awsBatchTarget{
+		awsAPI: testAWSAPI("batch", server.URL), queue: "arn:aws:batch:eu-west-1:123456789012:job-queue/video-encoder", definition: "video-encoder",
+	}
+	if _, err := startCloudJob(context.Background(), newDispatchClient(), target, testDispatch); err != nil {
+		t.Fatal(err)
+	}
+	r := (*requests)[0]
+	if auth := r.Header.Get("Authorization"); r.URL.Path != "/v1/submitjob" || !strings.Contains(auth, "/eu-west-1/batch/aws4_request") {
+		t.Fatalf("%s signed with %q", r.URL, auth)
+	}
+	var got struct {
+		JobName, JobQueue, JobDefinition string
+		ContainerOverrides               struct{ Environment []setting }
+	}
+	if err := json.Unmarshal([]byte((*bodies)[0]), &got); err != nil {
+		t.Fatal(err)
+	}
+	env := got.ContainerOverrides.Environment
+	if got.JobName != "encode-"+testDispatch.Job || got.JobQueue != target.queue || got.JobDefinition != target.definition ||
+		len(env) != 2 || env[0] != (setting{"ENCODE_PAIR", testDispatch.Pair}) || env[1] != (setting{"ENCODE_JOB", testDispatch.Job}) {
+		t.Fatalf("%+v", got)
+	}
+}
+
 func TestDispatchToLambda(t *testing.T) {
 	server, requests, bodies := recordRequests(t, http.StatusAccepted, "")
 	target := &lambdaTarget{
-		endpoint: server.URL, region: "eu-west-1", function: "arn:aws:lambda:eu-west-1:123456789012:function:video-encoder",
-		credentials: aws.Credentials{AccessKeyID: "AKID", SecretAccessKey: "secret"},
+		awsAPI: testAWSAPI("lambda", server.URL), function: "arn:aws:lambda:eu-west-1:123456789012:function:video-encoder",
 	}
 	if status, err := startCloudJob(context.Background(), newDispatchClient(), target, testDispatch); err != nil || status != http.StatusAccepted {
 		t.Fatal(status, err)
@@ -55,7 +84,7 @@ func TestDispatchToLambda(t *testing.T) {
 func TestDispatchToAzureBatch(t *testing.T) {
 	login, logins, forms := recordRequests(t, http.StatusOK, `{"access_token":"entra-token","expires_in":3599}`)
 	server, requests, bodies := recordRequests(t, http.StatusCreated, "")
-	target := &batchTarget{jobURL: server.URL + "/jobs/encode", image: "ghcr.io/example/encoder:1", tokenURL: login.URL, clientID: "id", clientSecret: "s&cret"}
+	target := &azureBatchTarget{jobURL: server.URL + "/jobs/encode", image: "ghcr.io/example/encoder:1", tokenURL: login.URL, clientID: "id", clientSecret: "s&cret"}
 	client := newDispatchClient()
 	for range 2 {
 		if status, err := startCloudJob(context.Background(), client, target, testDispatch); err != nil || status != http.StatusCreated {

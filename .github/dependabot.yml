@@ -27,7 +27,7 @@ updates:
         patterns: ["*"]
 
   - package-ecosystem: terraform
-    directories: [/deploy/aws-lambda, /deploy/azure-batch]
+    directories: [/deploy/aws-lambda, /deploy/aws-batch, /deploy/azure-batch]
     schedule:
       interval: weekly
     groups:

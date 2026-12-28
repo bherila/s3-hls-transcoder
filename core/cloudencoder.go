@@ -27,14 +27,19 @@ var cloudLeaseTTLSeconds = 180.0
 // it stopped.
 const cloudReportTime = 30 * time.Second
 
+// ErrCloudInterrupted means the machine is being taken away and the provider
+// starts the job again on another one.
+var ErrCloudInterrupted = errors.New("interrupted; the provider starts the job again")
+
 var errCloudTimeLimit = errors.New("the time limit was reached before the encode was done")
 
 // EncodeCloudJob encodes the source one job names, uploads it and records the
 // result for the host. pair is the pair's name, as in hlskeys --pair. It
 // returns an error when the job did not succeed; the result says so too, except
 // for a job that is over or that another encoder has. A deadline on ctx is the
-// provider's own time limit.
-func EncodeCloudJob(ctx context.Context, cfg *Config, logger *Logger, pair, jobID string) error {
+// provider's own time limit. restarts says that the provider starts the job
+// again if ctx is cancelled, so the job is left open for that.
+func EncodeCloudJob(ctx context.Context, cfg *Config, logger *Logger, pair, jobID string, restarts bool) error {
 	a := pairArgs{name: pair, logger: logger.WithFields(Fields{"tenant": pair, "job": jobID}), lockTTLSeconds: cloudLeaseTTLSeconds}
 	found := false
 	for i, p := range cfg.Pairs {
@@ -94,6 +99,13 @@ func EncodeCloudJob(ctx context.Context, cfg *Config, logger *Logger, pair, jobI
 		return cause // whoever has the job now reports on it
 	} else if err != nil && errors.Is(cause, errCloudTimeLimit) {
 		err = cause
+	}
+	if err != nil && restarts && errors.Is(ctx.Err(), context.Canceled) {
+		// Keep the claim: it tells the host that the job was taken. The next
+		// encoder waits for it to expire, and so does the host, for longer.
+		reported = false
+		a.logger.Warn("interrupted; the provider starts the job again", Fields{"sourceKey": job.SourceKey})
+		return err
 	}
 	if err != nil {
 		result.Status, result.Error = cloudFailed, err.Error()
@@ -258,6 +270,8 @@ type CloudEncoder struct {
 	// WakeURL, when set, gets a POST after each job (the host's POST /wake), so
 	// the host publishes the result without waiting for its next pass.
 	WakeURL, WakeToken string
+	// Restarts says that the provider starts an interrupted job again.
+	Restarts bool
 	// encode is replaced in tests.
 	encode func(ctx context.Context, pair, job string) error
 }
@@ -267,10 +281,13 @@ func (e *CloudEncoder) Run(ctx context.Context, pair, job string) error {
 	encode := e.encode
 	if encode == nil {
 		encode = func(ctx context.Context, pair, job string) error {
-			return EncodeCloudJob(ctx, e.Config, e.Logger, pair, job)
+			return EncodeCloudJob(ctx, e.Config, e.Logger, pair, job, e.Restarts)
 		}
 	}
 	err := encode(ctx, pair, job)
+	if err != nil && e.Restarts && errors.Is(ctx.Err(), context.Canceled) {
+		return ErrCloudInterrupted // nothing to tell the host yet
+	}
 	e.wakeHost(ctx)
 	return err
 }
