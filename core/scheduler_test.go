@@ -389,8 +389,18 @@ func TestWorkersCacheSameSourceKeyInDedicatedBuckets(t *testing.T) {
 			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
-			if len(f.locks) != 3 {
-				t.Fatalf("expected two original mappings and one tenant cursor, got %d objects", len(f.locks))
+			// Both workers can share a results bucket, so each has its own file.
+			statusKey := TranscoderStatusKey
+			if images {
+				statusKey = ImageHasherStatusKey
+			}
+			for _, dest := range []string{"dest-a/", "dest-b/"} {
+				if _, ok := f.locks[dest+statusKey]; !ok {
+					t.Fatalf("missing %s", dest+statusKey)
+				}
+			}
+			if len(f.locks) != 5 {
+				t.Fatalf("expected two original mappings, two status files and one tenant cursor, got %d objects", len(f.locks))
 			}
 			if _, ok := f.locks["dest-a/"+tenantCheckpointKey(opts.Config.Pairs, images)]; !ok {
 				t.Fatal("missing tenant cursor")
