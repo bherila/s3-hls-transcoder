@@ -53,7 +53,7 @@ func newCloudFixture(t *testing.T) *cloudFixture {
 		MaxRuntimeSeconds: 60, BudgetMultiplier: 0.75, LockTTLMultiplier: 1.5, EncodeTimeoutSeconds: 60,
 		PerceptualThreshold: 0.95, ErrorTombstones: true, TombstoneMaxAttempts: 3, Platform: PlatformLocal,
 		CleanupDeletedSources: true, SceneThreshold: 8, SceneThumbnailThreshold: 12, TrickplayIntervalSeconds: 1,
-		CloudEncode: &CloudEncodeConfig{URL: front.URL, Token: "cloud-token", MaxJobs: 2, TimeoutSeconds: 600},
+		CloudEncode: &CloudEncodeConfig{target: &httpTarget{url: front.URL, token: "cloud-token"}, MaxJobs: 2, TimeoutSeconds: 600},
 	}}
 	return f
 }
@@ -133,6 +133,14 @@ func (f *cloudFixture) expire(id string) {
 	job := f.job(id)
 	job.ExpiresAt = time.Now().Add(-time.Hour)
 	f.fake.put("dest", cloudJobKey(id), job)
+}
+
+// claimedAgo leaves the claim of an encoder that was killed that long ago.
+func (f *cloudFixture) claimedAgo(id string, ago time.Duration) {
+	f.fake.put("dest", cloudClaimKey(id), LockBody{
+		WorkerID: "killed", Purpose: f.job(id).Nonce, LockTTLSeconds: cloudLeaseTTLSeconds,
+		StartedAt: time.Now().Add(-ago).UTC().Format(time.RFC3339Nano),
+	})
 }
 
 func smallVideo(t *testing.T, pattern string) []byte {
@@ -238,13 +246,20 @@ func TestCloudFailuresFallBackToTheHost(t *testing.T) {
 			f.run()
 			f.expire(f.dispatched()[0].Job)
 		},
+		"no encoder takes the job": func(t *testing.T, f *cloudFixture) {
+			f.run()
+			id := f.dispatched()[0].Job
+			job := f.job(id)
+			job.DispatchedAt, job.ExpiresAt = time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+			f.fake.put("dest", cloudJobKey(id), job)
+		},
 		"encoder died while uploading": func(t *testing.T, f *cloudFixture) {
 			f.run()
 			id := f.dispatched()[0].Job
 			orphan := "sha256:" + strings.Repeat("e", 64)
-			f.fake.put("dest", cloudClaimKey(id), cloudClaim{Nonce: f.job(id).Nonce, ContentID: orphan})
+			f.claimedAgo(id, cloudRestartGrace+time.Hour)
+			f.fake.put("dest", cloudUploadKey(id), cloudUpload{Nonce: f.job(id).Nonce, ContentID: orphan})
 			f.fake.put("dest", ByIDPrefix(orphan)+"120p/seg_x.m4s", "partial")
-			f.expire(id)
 		},
 		"another encoder version": func(t *testing.T, f *cloudFixture) {
 			f.run()
@@ -508,13 +523,14 @@ func TestCloudEncoderHandler(t *testing.T) {
 	woken := make(chan string, 4)
 	host := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { woken <- r.Header.Get("Authorization") }))
 	defer host.Close()
-	handler, wait := NewCloudEncoderHandler(context.Background(), CloudEncoderOptions{
-		Logger: NewLogger(LevelError), Token: "secret", WakeURL: host.URL, WakeToken: "wake",
+	encoder := &CloudEncoder{
+		Logger: NewLogger(LevelError), WakeURL: host.URL, WakeToken: "wake",
 		encode: func(_ context.Context, pair, job string) error {
 			started <- pair + "/" + job
 			return <-finish
 		},
-	})
+	}
+	handler, wait := encoder.handler(context.Background(), "secret")
 	server := httptest.NewServer(handler)
 	defer server.Close()
 	post := func(token, body, prefer string) int {
@@ -564,8 +580,10 @@ func TestCloudEncoderHandler(t *testing.T) {
 }
 
 func TestCloudEncodeConfig(t *testing.T) {
+	names := []string{"TARGET", "TOKEN", "MAX_JOBS", "TIMEOUT_SECONDS", "MAX_SOURCE_BYTES", "FALLBACK", "IMAGE",
+		"ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "TENANT_ID", "CLIENT_ID", "CLIENT_SECRET"}
 	load := func(env map[string]string) (*CloudEncodeConfig, error) {
-		for _, k := range []string{"URL", "TOKEN", "MAX_JOBS", "TIMEOUT_SECONDS"} {
+		for _, k := range names {
 			t.Setenv("CLOUD_ENCODE_"+k, env[k])
 		}
 		return loadCloudEncode()
@@ -573,23 +591,207 @@ func TestCloudEncodeConfig(t *testing.T) {
 	if c, err := load(nil); c != nil || err != nil {
 		t.Fatalf("on by default: %+v %v", c, err)
 	}
-	c, err := load(map[string]string{"URL": "https://encode.example.test/jobs", "TOKEN": "t"})
-	if err != nil || c.MaxJobs != 2 || c.TimeoutSeconds != 7200 {
+	const (
+		web    = "https://encode.example.test/jobs"
+		lambda = "arn:aws:lambda:eu-west-1:123456789012:function:video-encoder"
+		batch  = "https://account.westeurope.batch.azure.com/jobs/encode"
+	)
+	c, err := load(map[string]string{"TARGET": web, "TOKEN": "t"})
+	if err != nil || c.MaxJobs != 2 || c.TimeoutSeconds != 7200 || c.MaxSourceBytes != 0 || c.NoFallback {
 		t.Fatalf("%+v %v", c, err)
 	}
-	if _, err := load(map[string]string{"URL": "http://127.0.0.1:8080/encode", "TOKEN": "t", "MAX_JOBS": "0"}); err != nil {
+	c, err = load(map[string]string{"TARGET": lambda, "ACCESS_KEY_ID": "AKID", "SECRET_ACCESS_KEY": "s", "MAX_SOURCE_BYTES": "1000"})
+	if err != nil || c.MaxSourceBytes != 1000 {
+		t.Fatalf("%+v %v", c, err)
+	}
+	if l, ok := c.target.(*lambdaTarget); !ok || l.region != "eu-west-1" || l.endpoint != "https://lambda.eu-west-1.amazonaws.com" {
+		t.Fatalf("%+v", c.target)
+	}
+	azure := map[string]string{"TARGET": batch, "IMAGE": "ghcr.io/example/encoder:1", "TENANT_ID": "tenant", "CLIENT_ID": "id", "CLIENT_SECRET": "s", "FALLBACK": "none"}
+	c, err = load(azure)
+	if err != nil || !c.NoFallback {
+		t.Fatalf("%+v %v", c, err)
+	}
+	if b, ok := c.target.(*batchTarget); !ok || b.tokenURL != "https://login.microsoftonline.com/tenant/oauth2/v2.0/token" {
+		t.Fatalf("%+v", c.target)
+	}
+	if _, err := load(map[string]string{"TARGET": "http://127.0.0.1:8080/encode", "TOKEN": "t", "MAX_JOBS": "0"}); err != nil {
 		t.Fatal(err)
 	}
 	for name, env := range map[string]map[string]string{
-		"no token":      {"URL": "https://encode.example.test"},
-		"clear http":    {"URL": "http://encode.example.test", "TOKEN": "t"},
-		"not a url":     {"URL": "encode", "TOKEN": "t"},
-		"fraction":      {"URL": "https://encode.example.test", "TOKEN": "t", "MAX_JOBS": "1.5"},
-		"negative":      {"URL": "https://encode.example.test", "TOKEN": "t", "MAX_JOBS": "-1"},
-		"short timeout": {"URL": "https://encode.example.test", "TOKEN": "t", "TIMEOUT_SECONDS": "10"},
+		"no token":                 {"TARGET": web},
+		"clear http":               {"TARGET": "http://encode.example.test", "TOKEN": "t"},
+		"not a url":                {"TARGET": "encode", "TOKEN": "t"},
+		"fraction":                 {"TARGET": web, "TOKEN": "t", "MAX_JOBS": "1.5"},
+		"negative":                 {"TARGET": web, "TOKEN": "t", "MAX_JOBS": "-1"},
+		"short timeout":            {"TARGET": web, "TOKEN": "t", "TIMEOUT_SECONDS": "10"},
+		"unknown fallback":         {"TARGET": web, "TOKEN": "t", "FALLBACK": "cloud"},
+		"no fallback, size limit":  {"TARGET": web, "TOKEN": "t", "FALLBACK": "none", "MAX_SOURCE_BYTES": "5"},
+		"no fallback, no jobs":     {"TARGET": web, "TOKEN": "t", "FALLBACK": "none", "MAX_JOBS": "0"},
+		"lambda without its key":   {"TARGET": lambda, "TOKEN": "t"},
+		"batch without its secret": {"TARGET": batch, "TOKEN": "t"},
+		"batch account, no job":    {"TARGET": "https://account.westeurope.batch.azure.com", "IMAGE": "i", "TENANT_ID": "t", "CLIENT_ID": "c", "CLIENT_SECRET": "s"},
 	} {
 		if _, err := load(env); err == nil {
 			t.Errorf("%s was accepted", name)
 		}
+	}
+	load(azure)
+	t.Setenv("ERROR_TOMBSTONES", "false")
+	if _, err := loadCloudEncode(); err == nil {
+		t.Error("retries without a limit were accepted")
+	}
+}
+
+func TestCloudHostThatCannotEncode(t *testing.T) {
+	video := smallVideo(t, "testsrc2")
+	const key = "videos/one.mp4"
+	f := newCloudFixture(t)
+	f.opts.Config.CloudEncode.NoFallback = true
+	f.putBytes("src", key, video)
+	// A provider that can't be reached is no fault of the video.
+	f.status = http.StatusForbidden
+	for range 4 {
+		if sum := f.run(); sum.Failed != 1 || sum.Processed != 0 {
+			t.Fatalf("provider down: %+v", sum)
+		}
+	}
+	if left := append(f.keys("dest/errors/"), f.keys("dest/"+cloudJobPrefix)...); len(left) != 0 {
+		t.Fatalf("blamed the video: %v", left)
+	}
+	f.status = http.StatusAccepted
+	f.run()
+	// Nor is one that has no machine to give.
+	id := f.dispatched()[len(f.dispatched())-1].Job
+	job := f.job(id)
+	job.DispatchedAt = time.Now().Add(-time.Hour)
+	f.fake.put("dest", cloudJobKey(id), job)
+	if sum := f.run(); sum.Failed != 1 || sum.Dispatched != 1 || len(f.keys("dest/errors/")) != 0 {
+		t.Fatalf("no capacity: %+v", sum)
+	}
+	// Each encode that fails is tried again in the cloud, up to the limit.
+	for attempt := 1; attempt <= 3; attempt++ {
+		jobs := f.dispatched()
+		f.claimedAgo(jobs[len(jobs)-1].Job, cloudRestartGrace+time.Hour)
+		sum := f.run()
+		again := attempt < 3
+		if sum.Failed != 1 || sum.Processed != 0 || (sum.Dispatched == 1) != again || (sum.Errored == 1) == again {
+			t.Fatalf("attempt %d: %+v", attempt, sum)
+		}
+	}
+	if len(f.keys("dest/by-id/")) != 0 || f.mapping(key) != nil {
+		t.Fatal("the host encoded it")
+	}
+	if left := f.keys("dest/" + cloudJobPrefix); len(left) != 0 {
+		t.Fatalf("leftover job objects %v", left)
+	}
+}
+
+func TestCloudLeavesLargeSourcesToTheHost(t *testing.T) {
+	f := newCloudFixture(t)
+	video := smallVideo(t, "testsrc2")
+	f.opts.Config.CloudEncode.MaxSourceBytes = int64(len(video)) - 1
+	f.putBytes("src", "videos/one.mp4", video)
+	if sum := f.run(); sum.Processed != 1 || sum.Dispatched != 0 {
+		t.Fatalf("summary %+v", sum)
+	}
+}
+
+// setForTest changes a package variable until the test ends.
+func setForTest[T any](t *testing.T, v *T, value T) {
+	old := *v
+	*v = value
+	t.Cleanup(func() { *v = old })
+}
+
+func TestCloudJobRestartedAfterItsMachineWasTaken(t *testing.T) {
+	f := newCloudFixture(t)
+	f.putBytes("src", "videos/one.mp4", smallVideo(t, "testsrc2"))
+	f.run()
+	job := f.dispatched()[0]
+	// The host gives the provider time to start the job again.
+	f.claimedAgo(job.Job, 8*time.Minute)
+	if sum := f.run(); sum.Pending != 1 || sum.Processed != 0 {
+		t.Fatalf("while the job may restart: %+v", sum)
+	}
+	// The second encoder waits out the first one's claim, then takes over.
+	setForTest(t, &cloudLeaseTTLSeconds, 2)
+	f.claimedAgo(job.Job, time.Second)
+	if err := f.encode(job); err != nil {
+		t.Fatal(err)
+	}
+	if sum := f.run(); sum.Processed != 1 || sum.Failed != 0 || len(f.keys("dest/"+cloudJobPrefix)) != 0 {
+		t.Fatalf("summary %+v, left %v", sum, f.keys("dest/"+cloudJobPrefix))
+	}
+}
+
+func TestCloudJobDeliveredTwice(t *testing.T) {
+	setForTest(t, &cloudLeaseTTLSeconds, 1)
+	f := newCloudFixture(t)
+	f.putBytes("src", "videos/one.mp4", smallVideo(t, "testsrc2"))
+	f.run()
+	job := f.dispatched()[0]
+	a := f.client()
+	first, err := AcquireLock(context.Background(), AcquireOptions{Client: a.destClient, Bucket: "dest", Key: cloudClaimKey(job.Job), LockTTLSeconds: 1, Purpose: f.job(job.Job).Nonce, Logger: a.logger})
+	if err != nil || first == nil {
+		t.Fatal(first, err)
+	}
+	first.KeepAlive(func(err error) { t.Error(err) })
+	if err := f.encode(job); err == nil || !strings.Contains(err.Error(), "another encoder") {
+		t.Fatalf("error %v", err)
+	}
+	first.Release(context.Background())
+	if len(f.keys("dest/by-id/")) != 0 {
+		t.Fatal("the second delivery uploaded something")
+	}
+}
+
+func TestCloudEncoderReportsTheProvidersTimeLimit(t *testing.T) {
+	f := newCloudFixture(t)
+	f.putBytes("src", "videos/one.mp4", smallVideo(t, "testsrc2"))
+	f.run()
+	job := f.dispatched()[0]
+	ctx, cancel := context.WithTimeout(context.Background(), cloudReportTime+20*time.Millisecond)
+	defer cancel()
+	e := &CloudEncoder{Config: f.encoderConfig(), Logger: f.opts.Logger}
+	event, _ := json.Marshal(job)
+	if err := e.LambdaHandler(ctx, event); !errors.Is(err, errCloudTimeLimit) {
+		t.Fatalf("error %v", err)
+	}
+	var result cloudResult
+	mustDecodeFake(t, f.fake, "dest", cloudResultKey(job.Job), &result)
+	if result.Status != cloudFailed || !strings.Contains(result.Error, "time limit") {
+		t.Fatalf("result %+v", result)
+	}
+	if err := e.LambdaHandler(ctx, []byte(`{"Records":[]}`)); err == nil {
+		t.Fatal("accepted an event that is not a job")
+	}
+}
+
+func TestCronRunPublishesItsOwnCloudEncodes(t *testing.T) {
+	setForTest(t, &cloudPollInterval, 20*time.Millisecond)
+	f := newCloudFixture(t)
+	f.putBytes("src", "videos/one.mp4", smallVideo(t, "testsrc2"))
+	passes := 0
+	opts := ServeOptions{
+		Logger: f.opts.Logger, AwaitFor: time.Minute,
+		Run: func(context.Context) RunSummary {
+			passes++
+			sum := f.run()
+			if passes == 1 {
+				go func() { _ = f.encode(f.dispatched()[0]) }()
+			}
+			return sum
+		},
+		Await: func(ctx context.Context) bool { return AwaitCloudResult(ctx, f.opts.Config, f.opts.Logger) },
+	}
+	if sum, err := Serve(context.Background(), opts); err != nil || sum.Processed != 1 || passes != 2 {
+		t.Fatalf("%+v %v after %d passes", sum, err, passes)
+	}
+	// It does not outstay its budget.
+	f.putBytes("src", "videos/two.mp4", []byte("two"))
+	opts.AwaitFor, passes = 100*time.Millisecond, 5
+	if sum, err := Serve(context.Background(), opts); err != nil || sum.Dispatched != 1 || passes != 6 {
+		t.Fatalf("%+v %v after %d passes", sum, err, passes)
 	}
 }

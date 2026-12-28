@@ -6,28 +6,34 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
 // This file is the encoder's side of cloud encoding (cmd/cloudencoder). See
 // cloudjob.go for the contract.
 
-// cloudLeaseTTLSeconds is short because the lease is renewed: a killed encoder
-// blocks its content for a few minutes, not for the length of a run.
-const cloudLeaseTTLSeconds = 300
+// cloudLeaseTTLSeconds is short because the claim and the lease are renewed: a
+// killed encoder blocks its job and its content for a few minutes, not for the
+// length of a run. A variable for tests.
+var cloudLeaseTTLSeconds = 180.0
+
+// cloudReportTime is kept free at the end of an encoder's life to record why
+// it stopped.
+const cloudReportTime = 30 * time.Second
+
+var errCloudTimeLimit = errors.New("the time limit was reached before the encode was done")
 
 // EncodeCloudJob encodes the source one job names, uploads it and records the
 // result for the host. pair is the pair's name, as in hlskeys --pair. It
 // returns an error when the job did not succeed; the result says so too, except
-// for a job that is gone or that another encoder already took.
+// for a job that is over or that another encoder has. A deadline on ctx is the
+// provider's own time limit.
 func EncodeCloudJob(ctx context.Context, cfg *Config, logger *Logger, pair, jobID string) error {
 	a := pairArgs{name: pair, logger: logger.WithFields(Fields{"tenant": pair, "job": jobID}), lockTTLSeconds: cloudLeaseTTLSeconds}
 	found := false
@@ -49,51 +55,81 @@ func EncodeCloudJob(ctx context.Context, cfg *Config, logger *Logger, pair, jobI
 	if job == nil || job.ID != jobID || job.HostOnly != "" || !time.Now().Before(job.ExpiresAt) {
 		return errors.New("the job does not exist or is over")
 	}
-	// Providers may deliver a job twice. The second one stops here, without a
-	// result, because the first is still going to write one.
-	claimed, err := claimCloudJob(ctx, a, job)
+	lock := AcquireOptions{
+		Client: a.destClient, Bucket: dest, Platform: cfg.Platform, Logger: a.logger,
+		MaxRuntimeSeconds: time.Until(job.ExpiresAt).Seconds(), LockTTLSeconds: cloudLeaseTTLSeconds,
+	}
+	claim, err := acquireOrOutwait(ctx, lock, cloudClaimKey(jobID), job.Nonce)
 	if err != nil {
 		return err
 	}
-	if !claimed {
-		return errors.New("the job was already taken by another encoder")
+	if claim == nil {
+		return errors.New("another encoder has the job")
+	}
+	reported := true
+	defer func() {
+		if reported {
+			releaseAfterRun(claim)
+		} else {
+			claim.stopRenewing() // left to expire, which tells the host
+		}
+	}()
+	if done, err := getJSONObject[cloudResult](ctx, a.destClient, dest, cloudResultKey(jobID)); err != nil {
+		return err
+	} else if done != nil && done.Nonce == job.Nonce {
+		return errors.New("the job is already done")
 	}
 
-	jctx, cancel := context.WithDeadline(ctx, job.ExpiresAt)
-	defer cancel()
-	result, err := encodeCloudJob(jctx, cfg, a, job)
+	end := job.ExpiresAt
+	if limit, ok := ctx.Deadline(); ok && limit.Add(-cloudReportTime).Before(end) {
+		end = limit.Add(-cloudReportTime)
+	}
+	lctx, stop := context.WithDeadlineCause(ctx, end, errCloudTimeLimit)
+	defer stop()
+	jctx, cancel := context.WithCancelCause(lctx)
+	defer cancel(nil)
+	claim.KeepAlive(cancel)
+	result, err := encodeCloudJob(jctx, cfg, a, job, lock)
+	if cause := context.Cause(jctx); errors.Is(cause, errLockLost) {
+		return cause // whoever has the job now reports on it
+	} else if err != nil && errors.Is(cause, errCloudTimeLimit) {
+		err = cause
+	}
 	if err != nil {
 		result.Status, result.Error = cloudFailed, err.Error()
 		a.logger.Error("cloud encode failed", Fields{"sourceKey": job.SourceKey, "error": err.Error()})
 	}
 	result.Nonce, result.FinishedAt = job.Nonce, time.Now().UTC()
 	// A signal or the deadline ends the work, not the report about it.
-	rctx, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer stop()
+	rctx, stopReport := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer stopReport()
 	if werr := putJSONObject(rctx, a.destClient, dest, cloudResultKey(jobID), result); werr != nil {
+		reported = false
 		return errors.Join(err, werr)
 	}
 	return err
 }
 
-func claimCloudJob(ctx context.Context, a pairArgs, job *cloudJob) (bool, error) {
-	body, err := json.Marshal(cloudClaim{Nonce: job.Nonce, ClaimedAt: time.Now().UTC()})
-	if err != nil {
-		return false, err
+// acquireOrOutwait takes a lock. If another encoder holds it, it waits once for
+// the time that lock lives without being renewed: a provider that lost a machine
+// starts its job again on another one, and the first encoder's locks remain. It
+// returns nil if the holder turns out to be alive.
+func acquireOrOutwait(ctx context.Context, opts AcquireOptions, key, purpose string) (*LockHandle, error) {
+	opts.Key, opts.Purpose = key, purpose
+	lock, err := AcquireLock(ctx, opts)
+	if lock != nil || err != nil {
+		return lock, err
 	}
-	_, err = a.destClient.PutObject(ctx, &s3.PutObjectInput{
-		Bucket: aws.String(a.pair.Dest.Bucket), Key: aws.String(cloudClaimKey(job.ID)),
-		Body: bytes.NewReader(body), ContentType: aws.String("application/json"), IfNoneMatch: aws.String("*"),
-	})
-	if IsPreconditionFailed(err) {
-		return false, nil
+	sleepCtx(ctx, time.Duration(opts.LockTTLSeconds*float64(time.Second))+time.Second)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
-	return err == nil, err
+	return AcquireLock(ctx, opts)
 }
 
 // encodeCloudJob does the work. The result it returns with an error carries the
 // content ID, so the host can remove whatever was uploaded.
-func encodeCloudJob(ctx context.Context, cfg *Config, a pairArgs, job *cloudJob) (result cloudResult, err error) {
+func encodeCloudJob(ctx context.Context, cfg *Config, a pairArgs, job *cloudJob, lock AcquireOptions) (result cloudResult, err error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer func() {
 		if cause := context.Cause(ctx); err != nil && errors.Is(cause, errLockLost) {
@@ -139,11 +175,7 @@ func encodeCloudJob(ctx context.Context, cfg *Config, a pairArgs, job *cloudJob)
 	contentID := FormatContentID(SchemeSHA256, dl.SHA256)
 	result.ContentID = contentID
 
-	lease, err := AcquireLease(ctx, AcquireOptions{
-		Client: a.destClient, Bucket: dest, Platform: a.cfg.Platform,
-		MaxRuntimeSeconds: time.Until(job.ExpiresAt).Seconds(), LockTTLSeconds: a.lockTTLSeconds, Logger: a.logger,
-		Purpose: LeasePurposeTranscode,
-	}, contentID)
+	lease, err := acquireOrOutwait(ctx, lock, LeaseKey(contentID), LeasePurposeTranscode)
 	if err != nil {
 		return result, err
 	}
@@ -181,7 +213,7 @@ func encodeCloudJob(ctx context.Context, cfg *Config, a pairArgs, job *cloudJob)
 	if current == nil || current.Nonce != job.Nonce || current.HostOnly != "" {
 		return result, errors.New("the host gave up on the job")
 	}
-	if err := putJSONObject(ctx, a.destClient, dest, cloudClaimKey(job.ID), cloudClaim{Nonce: job.Nonce, ClaimedAt: job.DispatchedAt, ContentID: contentID}); err != nil {
+	if err := putJSONObject(ctx, a.destClient, dest, cloudUploadKey(job.ID), cloudUpload{Nonce: job.Nonce, ContentID: contentID}); err != nil {
 		return result, err
 	}
 	prefix := ByIDPrefix(contentID)
@@ -218,13 +250,10 @@ func encodeCloudJob(ctx context.Context, cfg *Config, a pairArgs, job *cloudJob)
 	return result, nil
 }
 
-// CloudEncoderOptions configures the encoder's HTTP server.
-type CloudEncoderOptions struct {
+// CloudEncoder runs jobs for a host, however the provider hands them over.
+type CloudEncoder struct {
 	Config *Config
 	Logger *Logger
-	Addr   string
-	// Token must accompany every job as a bearer token.
-	Token string
 	// WakeURL, when set, gets a POST after each job (the host's POST /wake), so
 	// the host publishes the result without waiting for its next pass.
 	WakeURL, WakeToken string
@@ -232,7 +261,38 @@ type CloudEncoderOptions struct {
 	encode func(ctx context.Context, pair, job string) error
 }
 
-// NewCloudEncoderHandler serves POST /encode {"pair","job"} and GET /healthz.
+// Run encodes one job and wakes the host.
+func (e *CloudEncoder) Run(ctx context.Context, pair, job string) error {
+	encode := e.encode
+	if encode == nil {
+		encode = func(ctx context.Context, pair, job string) error {
+			return EncodeCloudJob(ctx, e.Config, e.Logger, pair, job)
+		}
+	}
+	err := encode(ctx, pair, job)
+	e.wakeHost(ctx)
+	return err
+}
+
+// parseCloudDispatch reads the pair and the job from a provider's event.
+func parseCloudDispatch(r io.Reader) (cloudDispatch, error) {
+	var d cloudDispatch
+	if err := json.NewDecoder(r).Decode(&d); err != nil || d.Pair == "" || !cloudJobIDPattern.MatchString(d.Job) {
+		return d, errors.New(`expected {"pair":"…","job":"…"}`)
+	}
+	return d, nil
+}
+
+// LambdaHandler handles one AWS Lambda event, which is the dispatch itself.
+func (e *CloudEncoder) LambdaHandler(ctx context.Context, event json.RawMessage) error {
+	d, err := parseCloudDispatch(bytes.NewReader(event))
+	if err != nil {
+		return err
+	}
+	return e.Run(ctx, d.Pair, d.Job)
+}
+
+// handler serves POST /encode {"pair","job"} and GET /healthz.
 //
 // It runs one job at a time and answers 429 while it is busy. By default the
 // response comes when the job has ended, which keeps a container or function
@@ -240,13 +300,7 @@ type CloudEncoderOptions struct {
 // that sends "Prefer: respond-async" gets 202 at once. A caller that
 // disconnects does not end the job; ending ctx does. wait blocks until no job
 // is running.
-func NewCloudEncoderHandler(ctx context.Context, opts CloudEncoderOptions) (handler http.Handler, wait func()) {
-	encode := opts.encode
-	if encode == nil {
-		encode = func(ctx context.Context, pair, job string) error {
-			return EncodeCloudJob(ctx, opts.Config, opts.Logger, pair, job)
-		}
-	}
+func (e *CloudEncoder) handler(ctx context.Context, token string) (handler http.Handler, wait func()) {
 	busy := make(chan struct{}, 1)
 	var running sync.WaitGroup
 	mux := http.NewServeMux()
@@ -254,13 +308,13 @@ func NewCloudEncoderHandler(ctx context.Context, opts CloudEncoderOptions) (hand
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc("POST /encode", func(w http.ResponseWriter, r *http.Request) {
-		if opts.Token == "" || !wakeTokenValid(opts.Token, r) {
+		if token == "" || !wakeTokenValid(token, r) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		var req cloudDispatch
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil || req.Pair == "" || !cloudJobIDPattern.MatchString(req.Job) {
-			http.Error(w, "expected {\"pair\":\"…\",\"job\":\"…\"}", http.StatusBadRequest)
+		req, err := parseCloudDispatch(http.MaxBytesReader(w, r.Body, 4<<10))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		select {
@@ -274,9 +328,8 @@ func NewCloudEncoderHandler(ctx context.Context, opts CloudEncoderOptions) (hand
 		running.Add(1)
 		go func() {
 			defer running.Done()
-			err := encode(ctx, req.Pair, req.Job)
+			err := e.Run(ctx, req.Pair, req.Job)
 			<-busy
-			wakeHost(ctx, opts)
 			done <- err
 		}()
 		if strings.Contains(r.Header.Get("Prefer"), "respond-async") {
@@ -297,16 +350,16 @@ func NewCloudEncoderHandler(ctx context.Context, opts CloudEncoderOptions) (hand
 }
 
 // wakeHost is a hint: without it the host settles the job on its next pass.
-func wakeHost(ctx context.Context, opts CloudEncoderOptions) {
-	if opts.WakeURL == "" {
+func (e *CloudEncoder) wakeHost(ctx context.Context) {
+	if e.WakeURL == "" {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, opts.WakeURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.WakeURL, nil)
 	if err == nil {
-		if opts.WakeToken != "" {
-			req.Header.Set("Authorization", "Bearer "+opts.WakeToken)
+		if e.WakeToken != "" {
+			req.Header.Set("Authorization", "Bearer "+e.WakeToken)
 		}
 		client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 		var res *http.Response
@@ -318,24 +371,24 @@ func wakeHost(ctx context.Context, opts CloudEncoderOptions) {
 		}
 	}
 	if err != nil {
-		opts.Logger.Warn("could not wake the host; it will find the result on its next pass", Fields{"error": err.Error()})
+		e.Logger.Warn("could not wake the host; it will find the result on its next pass", Fields{"error": err.Error()})
 	}
 }
 
-// ServeCloudEncoder runs the encoder's HTTP server until ctx ends, then lets a
-// running job record that it was interrupted.
-func ServeCloudEncoder(ctx context.Context, opts CloudEncoderOptions) error {
-	if opts.Token == "" {
+// Serve runs the encoder's HTTP server until ctx ends, then lets a running job
+// record that it was interrupted. token must accompany every job.
+func (e *CloudEncoder) Serve(ctx context.Context, addr, token string) error {
+	if token == "" {
 		return errors.New("a token is required: anyone who can start jobs can spend money")
 	}
-	handler, wait := NewCloudEncoderHandler(ctx, opts)
-	listener, err := newListener(ctx, opts.Addr)
+	handler, wait := e.handler(ctx, token)
+	listener, err := newListener(ctx, addr)
 	if err != nil {
-		return fmt.Errorf("address %q: %w", opts.Addr, err)
+		return fmt.Errorf("address %q: %w", addr, err)
 	}
 	// No ReadTimeout: it would also end the wait of a request for its encode.
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
-	opts.Logger.Info("cloud encoder listening", Fields{"addr": listener.Addr().String(), "version": Version})
+	e.Logger.Info("cloud encoder listening", Fields{"addr": listener.Addr().String(), "version": Version})
 	failed := make(chan error, 1)
 	go func() { failed <- server.Serve(listener) }()
 	select {

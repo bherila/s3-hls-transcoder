@@ -33,7 +33,7 @@ type RunSummary struct {
 	// Excluded counts sources skipped because an exclusion marker names them.
 	Excluded int `json:"excluded,omitempty"`
 	// Dispatched counts sources sent to the cloud encoder this run; Pending
-	// those waiting for it (CLOUD_ENCODE_URL).
+	// those waiting for it (CLOUD_ENCODE_TARGET).
 	Dispatched int `json:"dispatched,omitempty"`
 	Pending    int `json:"pending,omitempty"`
 }

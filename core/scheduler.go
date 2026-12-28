@@ -294,7 +294,7 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 			if err != nil {
 				sum.Failed++
 				p.args.logger.Error("source processing failed", Fields{"sourceKey": source.Key, "error": err.Error()})
-				if cfg.ErrorTombstones {
+				if cfg.ErrorTombstones && !errors.Is(err, errCloudUnavailable) {
 					writeFailureTombstone(p.work, p.args, source, err)
 				}
 				continue

@@ -1,15 +1,12 @@
 package core
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"math"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"regexp"
@@ -20,77 +17,91 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
-// Cloud encoding (CLOUD_ENCODE_URL). The worker on the host stays the only
+// Cloud encoding (CLOUD_ENCODE_TARGET). The worker on the host stays the only
 // writer of everything shared: the lock, indexes, mappings, tombstones and
 // cleanup. A cloud encoder (cmd/cloudencoder) only encodes one source and
 // uploads its files under by-id/<contentId>/, all but master.m3u8. Until the
 // host writes that file and the mapping, the output does not exist for anyone.
 //
-// The two sides talk through three objects per job in the destination bucket:
+// The two sides talk through four objects per job in the destination bucket:
 //
 //	cloud-jobs/<id>/job.json     host → encoder: what to encode, how, until when
-//	cloud-jobs/<id>/claim.json   encoder: this job was started
+//	cloud-jobs/<id>/claim.json   encoder: a lock, renewed while it works
+//	cloud-jobs/<id>/upload.json  encoder → host: where it uploads to, for cleanup
 //	cloud-jobs/<id>/result.json  encoder → host: what was uploaded, or why not
 //
 // A source version gets one cloud attempt. If it fails or runs out of time the
-// host encodes the source itself, so a broken cloud setup costs time, not videos.
+// host encodes the source itself, so a broken cloud setup costs time, not
+// videos. A host that can't encode (CLOUD_ENCODE_FALLBACK=none) counts the
+// failure toward the source's tombstone instead and sends it again.
 
 const (
 	cloudJobPrefix = "cloud-jobs/"
 	// cloudJobMargin separates the encoder's own deadline from the moment the
 	// host gives up on it, so the two never work on a job at once.
 	cloudJobMargin = time.Minute
-	// cloudDispatchTimeout bounds the call that starts a job.
-	cloudDispatchTimeout = 30 * time.Second
+	// cloudRestartGrace is how long after an encoder's last sign of life the
+	// host gives up on it. Until then the provider may start the job again, as
+	// Azure Batch does when a Spot machine is taken away.
+	cloudRestartGrace = 10 * time.Minute
+	// cloudStartGrace is how long the host waits for an encoder to take a job.
+	// A pool of Spot machines that grows from zero needs 10 to 15 minutes.
+	cloudStartGrace = 30 * time.Minute
 )
 
 // CloudEncodeConfig turns on cloud encoding for a transcoder.
 type CloudEncodeConfig struct {
-	// URL accepts POST {"pair","job"} with Token as a bearer token, and answers
-	// 2xx once the job is accepted (it must not wait for the encode).
-	URL   string
-	Token string
+	target cloudTarget
 	// MaxJobs is how many unfinished jobs each destination bucket may have.
 	// 0 starts no new ones and still publishes those that finish.
 	MaxJobs int
 	// TimeoutSeconds is how long a job may take from its dispatch.
 	TimeoutSeconds float64
+	// MaxSourceBytes leaves larger sources to the host. 0 means no limit.
+	MaxSourceBytes int64
+	// NoFallback is for a host that can't encode: a failed job is sent again,
+	// up to TOMBSTONE_MAX_ATTEMPTS times.
+	NoFallback bool
 }
 
 func loadCloudEncode() (*CloudEncodeConfig, error) {
-	c := CloudEncodeConfig{URL: os.Getenv("CLOUD_ENCODE_URL"), Token: os.Getenv("CLOUD_ENCODE_TOKEN")}
-	if c.URL == "" {
-		return nil, nil
-	}
-	u, err := url.Parse(c.URL)
-	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
-		return nil, errors.New("CLOUD_ENCODE_URL must be an http(s) URL")
-	}
-	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
-		return nil, errors.New("CLOUD_ENCODE_URL must use https unless it is a loopback address: the token is sent with every request")
-	}
-	if c.Token == "" {
-		return nil, errors.New("CLOUD_ENCODE_TOKEN is required with CLOUD_ENCODE_URL")
-	}
-	maxJobs, err := parseNumber("CLOUD_ENCODE_MAX_JOBS", 2)
-	if err != nil {
+	target, err := loadCloudTarget()
+	if target == nil || err != nil {
 		return nil, err
 	}
-	if maxJobs < 0 || maxJobs > 1000 || maxJobs != float64(int(maxJobs)) {
-		return nil, errors.New("CLOUD_ENCODE_MAX_JOBS must be a whole number from 0 to 1000")
+	c := CloudEncodeConfig{target: target}
+	for _, n := range []struct {
+		name               string
+		fallback, min, max float64
+		set                func(float64)
+	}{
+		{"CLOUD_ENCODE_MAX_JOBS", 2, 0, 1000, func(v float64) { c.MaxJobs = int(v) }},
+		{"CLOUD_ENCODE_TIMEOUT_SECONDS", 7200, 300, 86400, func(v float64) { c.TimeoutSeconds = v }},
+		{"CLOUD_ENCODE_MAX_SOURCE_BYTES", 0, 0, 1 << 50, func(v float64) { c.MaxSourceBytes = int64(v) }},
+	} {
+		v, err := parseNumber(n.name, n.fallback)
+		if err != nil {
+			return nil, err
+		}
+		if v < n.min || v > n.max || v != math.Trunc(v) {
+			return nil, fmt.Errorf("%s must be a whole number from %.0f to %.0f", n.name, n.min, n.max)
+		}
+		n.set(v)
 	}
-	c.MaxJobs = int(maxJobs)
-	if c.TimeoutSeconds, err = parseNumber("CLOUD_ENCODE_TIMEOUT_SECONDS", 7200); err != nil {
-		return nil, err
-	}
-	if c.TimeoutSeconds < 300 || c.TimeoutSeconds > 86400 {
-		return nil, errors.New("CLOUD_ENCODE_TIMEOUT_SECONDS must be between 300 and 86400")
+	switch v := os.Getenv("CLOUD_ENCODE_FALLBACK"); v {
+	case "", "host":
+	case "none":
+		c.NoFallback = true
+		if c.MaxSourceBytes != 0 || c.MaxJobs == 0 {
+			return nil, errors.New("CLOUD_ENCODE_FALLBACK=none can't be combined with CLOUD_ENCODE_MAX_SOURCE_BYTES or CLOUD_ENCODE_MAX_JOBS=0, which leave videos to the host")
+		}
+		if os.Getenv("ERROR_TOMBSTONES") == "false" {
+			return nil, errors.New("CLOUD_ENCODE_FALLBACK=none needs ERROR_TOMBSTONES: without them a broken video would be sent, and paid for, forever")
+		}
+	default:
+		return nil, fmt.Errorf("CLOUD_ENCODE_FALLBACK must be host or none, not %q", v)
 	}
 	return &c, nil
-}
-
-func isLoopbackHost(host string) bool {
-	return host == "localhost" || host == "::1" || strings.HasPrefix(host, "127.")
 }
 
 // cloudSettings are the host's encode settings, carried by the job so the
@@ -126,12 +137,11 @@ type cloudJob struct {
 	HostOnly string `json:"hostOnly,omitempty"`
 }
 
-// cloudClaim is claim.json. ContentID is added before the first upload, so the
-// host can clean up after an encoder that died.
-type cloudClaim struct {
-	Nonce     string    `json:"nonce"`
-	ClaimedAt time.Time `json:"claimedAt"`
-	ContentID string    `json:"contentId,omitempty"`
+// cloudUpload is upload.json, written before the first upload so the host can
+// clean up after an encoder that died.
+type cloudUpload struct {
+	Nonce     string `json:"nonce"`
+	ContentID string `json:"contentId"`
 }
 
 type cloudStatus string
@@ -165,6 +175,7 @@ var cloudJobIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 func cloudJobKey(id string) string    { return cloudJobPrefix + id + "/job.json" }
 func cloudClaimKey(id string) string  { return cloudJobPrefix + id + "/claim.json" }
+func cloudUploadKey(id string) string { return cloudJobPrefix + id + "/upload.json" }
 func cloudResultKey(id string) string { return cloudJobPrefix + id + "/result.json" }
 
 // cloudJobID names the job for one version of one source.
@@ -179,16 +190,25 @@ func cloudJobID(pair BucketPair, source SourceObject) string {
 // cloudRecord is one job as found in the bucket.
 type cloudRecord struct {
 	job    cloudJob
-	claim  *cloudClaim
+	claim  *LockBody
+	upload *cloudUpload
 	result *cloudResult
+}
+
+func (r *cloudRecord) started() bool { return r.claim != nil || r.upload != nil || r.result != nil }
+
+// dead reports whether an encoder took the job and then stopped renewing its
+// claim, long enough ago that it will not be started again.
+func (r *cloudRecord) dead() bool {
+	return r.claim != nil && !r.claim.live(time.Now().Add(-cloudRestartGrace))
 }
 
 func (r *cloudRecord) contentID() string {
 	if r.result != nil && r.result.ContentID != "" {
 		return r.result.ContentID
 	}
-	if r.claim != nil {
-		return r.claim.ContentID
+	if r.upload != nil {
+		return r.upload.ContentID
 	}
 	return ""
 }
@@ -204,14 +224,7 @@ type cloudQueue struct {
 // openCloudQueue reads a pair's jobs and settles the finished ones: it
 // publishes what was encoded, and hands what failed or expired to the host.
 func openCloudQueue(ctx context.Context, a pairArgs, sum *RunSummary) (*cloudQueue, error) {
-	q := &cloudQueue{
-		cfg: *a.cfg.CloudEncode, records: map[string]*cloudRecord{},
-		client: &http.Client{
-			Timeout: cloudDispatchTimeout,
-			// Never forward the token to another address.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
-	}
+	q := &cloudQueue{cfg: *a.cfg.CloudEncode, records: map[string]*cloudRecord{}, client: newDispatchClient()}
 	dest := a.pair.Dest.Bucket
 	ids := map[string]bool{}
 	for obj, err := range ScanSource(ctx, a.destClient, dest, ScanOptions{Prefix: cloudJobPrefix, Filter: func(string) bool { return true }}) {
@@ -235,14 +248,20 @@ func openCloudQueue(ctx context.Context, a pairArgs, sum *RunSummary) (*cloudQue
 			continue
 		}
 		r := &cloudRecord{job: *job}
-		if r.claim, err = getJSONObject[cloudClaim](ctx, a.destClient, dest, cloudClaimKey(id)); err != nil {
+		if r.claim, err = readLock(ctx, a.destClient, dest, cloudClaimKey(id)); err != nil {
+			return nil, err
+		}
+		if r.upload, err = getJSONObject[cloudUpload](ctx, a.destClient, dest, cloudUploadKey(id)); err != nil {
 			return nil, err
 		}
 		if r.result, err = getJSONObject[cloudResult](ctx, a.destClient, dest, cloudResultKey(id)); err != nil {
 			return nil, err
 		}
-		if r.claim != nil && r.claim.Nonce != job.Nonce {
+		if r.claim != nil && r.claim.Purpose != job.Nonce {
 			r.claim = nil
+		}
+		if r.upload != nil && r.upload.Nonce != job.Nonce {
+			r.upload = nil
 		}
 		if r.result != nil && r.result.Nonce != job.Nonce {
 			r.result = nil
@@ -269,8 +288,16 @@ func (q *cloudQueue) settle(ctx context.Context, a pairArgs, id string, r *cloud
 	if err != nil {
 		return err
 	}
-	expired := time.Now().After(r.job.ExpiresAt.Add(cloudJobMargin))
-	if r.job.HostOnly == "" && r.result == nil && !expired {
+	failure := ""
+	switch {
+	case !r.started() && time.Since(r.job.DispatchedAt) > cloudStartGrace:
+		failure = "no cloud encoder took the job"
+	case time.Now().After(r.job.ExpiresAt.Add(cloudJobMargin)):
+		failure = "the cloud encoder did not finish in time"
+	case r.dead():
+		failure = "the cloud encoder stopped without a result"
+	}
+	if r.job.HostOnly == "" && r.result == nil && failure == "" {
 		return nil // running, even if its source is gone: settle it once it has stopped
 	}
 	existing, err := ReadMapping(ctx, a.destClient, a.pair.Dest.Bucket, r.job.SourceKey)
@@ -290,13 +317,13 @@ func (q *cloudQueue) settle(ctx context.Context, a pairArgs, id string, r *cloud
 		return nil
 	}
 	if r.result == nil {
-		return q.leaveToHost(ctx, a, id, r, "the cloud encoder did not finish in time")
+		return q.giveUp(ctx, a, id, r, source, failure, sum)
 	}
 	switch r.result.Status {
 	case cloudEncoded:
 		deduped, err := q.publish(ctx, a, source, existing, r)
 		if errors.Is(err, errCloudResultUnusable) {
-			return q.leaveToHost(ctx, a, id, r, err.Error())
+			return q.giveUp(ctx, a, id, r, source, err.Error(), sum)
 		}
 		if err != nil {
 			return err
@@ -314,7 +341,7 @@ func (q *cloudQueue) settle(ctx context.Context, a pairArgs, id string, r *cloud
 		return q.remove(ctx, a, id)
 	case cloudExists, cloudBusy:
 		if !contentPattern.MatchString(r.result.ContentID) {
-			return q.leaveToHost(ctx, a, id, r, "the result names no content")
+			return q.giveUp(ctx, a, id, r, source, "the result names no content", sum)
 		}
 		published, err := TranscodedOutputExists(ctx, a.destClient, a.pair.Dest.Bucket, r.result.ContentID)
 		if err != nil {
@@ -331,7 +358,7 @@ func (q *cloudQueue) settle(ctx context.Context, a pairArgs, id string, r *cloud
 		// sweep that follows may dispatch it again.
 		return q.remove(ctx, a, id)
 	default:
-		return q.leaveToHost(ctx, a, id, r, firstNonEmpty(r.result.Error, "unknown result"))
+		return q.giveUp(ctx, a, id, r, source, firstNonEmpty(r.result.Error, "unknown result"), sum)
 	}
 }
 
@@ -522,6 +549,24 @@ func (q *cloudQueue) discard(ctx context.Context, a pairArgs, id string, r *clou
 	return DeleteFingerprint(ctx, a.destClient, dest, contentID)
 }
 
+// giveUp settles a job that failed. The host encodes the source, or, when it
+// can't, the failure counts toward a tombstone and the source is sent again.
+func (q *cloudQueue) giveUp(ctx context.Context, a pairArgs, id string, r *cloudRecord, source SourceObject, reason string, sum *RunSummary) error {
+	if !q.cfg.NoFallback {
+		return q.leaveToHost(ctx, a, id, r, reason)
+	}
+	sum.Failed++
+	a.logger.Error("cloud encode failed", Fields{"sourceKey": r.job.SourceKey, "job": id, "error": reason})
+	if err := q.discard(ctx, a, id, r); err != nil {
+		return err
+	}
+	if r.started() { // otherwise nothing is known against the video
+		// The count goes first: a crash in between must not lose an attempt.
+		writeFailureTombstone(ctx, a, source, errors.New("cloud encode: "+reason))
+	}
+	return q.remove(ctx, a, id)
+}
+
 // leaveToHost gives up on the cloud for this source version. The record stays,
 // so that later passes do not dispatch it again.
 func (q *cloudQueue) leaveToHost(ctx context.Context, a pairArgs, id string, r *cloudRecord, reason string) error {
@@ -530,20 +575,24 @@ func (q *cloudQueue) leaveToHost(ctx context.Context, a pairArgs, id string, r *
 		return err
 	}
 	r.job.HostOnly = reason
-	r.claim, r.result = nil, nil
+	r.claim, r.upload, r.result = nil, nil, nil
 	return putJSONObject(ctx, a.destClient, a.pair.Dest.Bucket, cloudJobKey(id), r.job)
 }
 
 func (q *cloudQueue) remove(ctx context.Context, a pairArgs, id string) error {
 	delete(q.records, id)
-	// job.json goes first: without it, nobody acts on the other two.
-	for _, key := range []string{cloudJobKey(id), cloudClaimKey(id), cloudResultKey(id)} {
+	// job.json goes first: without it, nobody acts on the others.
+	for _, key := range []string{cloudJobKey(id), cloudClaimKey(id), cloudUploadKey(id), cloudResultKey(id)} {
 		if _, err := a.destClient.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(a.pair.Dest.Bucket), Key: aws.String(key)}); err != nil && !IsNotFound(err) {
 			return err
 		}
 	}
 	return nil
 }
+
+// errCloudUnavailable means no job could be started. It says nothing about the
+// source, which waits for a later pass.
+var errCloudUnavailable = errors.New("the cloud encoder could not be started")
 
 // offer gives a source to the cloud. handled is false when the host should
 // encode it itself.
@@ -552,7 +601,7 @@ func (q *cloudQueue) offer(ctx context.Context, a pairArgs, source SourceObject)
 	if r := q.records[id]; r != nil {
 		return outcomePending, r.job.HostOnly == "", nil
 	}
-	if q.cfg.MaxJobs == 0 {
+	if q.cfg.MaxJobs == 0 || q.cfg.MaxSourceBytes > 0 && source.Size > q.cfg.MaxSourceBytes {
 		return 0, false, nil
 	}
 	if q.active >= q.cfg.MaxJobs {
@@ -578,7 +627,7 @@ func (q *cloudQueue) offer(ctx context.Context, a pairArgs, source SourceObject)
 	}
 	r := &cloudRecord{job: job}
 	q.records[id] = r
-	status, err := q.dispatch(ctx, a, id)
+	status, err := startCloudJob(ctx, q.client, q.cfg.target, cloudDispatch{Pair: a.name, Job: id})
 	switch {
 	case ctx.Err() != nil:
 		return 0, true, ctx.Err() // the job expires, or the encoder has it
@@ -586,6 +635,10 @@ func (q *cloudQueue) offer(ctx context.Context, a pairArgs, source SourceObject)
 		// The provider is full: wait for a later pass.
 		q.active = q.cfg.MaxJobs
 		return outcomePending, true, q.remove(ctx, a, id)
+	case err != nil && q.cfg.NoFallback:
+		// Not this video's fault, and the next one would fare no better.
+		q.active = q.cfg.MaxJobs
+		return outcomePending, true, errors.Join(q.remove(ctx, a, id), fmt.Errorf("%w: %w", errCloudUnavailable, err))
 	case err != nil:
 		return 0, false, q.leaveToHost(ctx, a, id, r, "dispatch failed: "+err.Error())
 	}
@@ -594,38 +647,38 @@ func (q *cloudQueue) offer(ctx context.Context, a pairArgs, source SourceObject)
 	return outcomeDispatched, true, nil
 }
 
-// cloudDispatch is the body of the call that starts a job. It names no bucket
-// and carries no credential: the encoder has its own configuration.
-type cloudDispatch struct {
-	Pair string `json:"pair"`
-	Job  string `json:"job"`
-}
+// cloudPollInterval is how often a one-shot run looks for finished jobs. A
+// variable for tests.
+var cloudPollInterval = 15 * time.Second
 
-func (q *cloudQueue) dispatch(ctx context.Context, a pairArgs, id string) (status int, err error) {
-	body, err := json.Marshal(cloudDispatch{Pair: a.name, Job: id})
-	if err != nil {
-		return 0, err
+// AwaitCloudResult blocks until a cloud encoder has reported on a job of any
+// pair, and returns false if ctx ends first. It only lists job objects, so a
+// cron run can wait for its jobs without scanning the buckets again and again.
+func AwaitCloudResult(ctx context.Context, cfg *Config, logger *Logger) bool {
+	if cfg.CloudEncode == nil {
+		return false
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, q.cfg.URL, bytes.NewReader(body))
-	if err != nil {
-		return 0, err
+	clients := make([]*s3.Client, len(cfg.Pairs))
+	for i, pair := range cfg.Pairs {
+		clients[i] = NewS3Client(pair.Dest)
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+q.cfg.Token)
-	// cmd/cloudencoder answers at once when asked to, instead of after the encode.
-	req.Header.Set("Prefer", "respond-async")
-	res, err := q.client.Do(req)
-	if err != nil {
-		var uerr *url.Error
-		if errors.As(err, &uerr) {
-			err = uerr.Err // without the URL, which may hold a secret path
+	for {
+		sleepCtx(ctx, cloudPollInterval)
+		if ctx.Err() != nil {
+			return false
 		}
-		return 0, err
+		for i, pair := range cfg.Pairs {
+			for obj, err := range ScanSource(ctx, clients[i], pair.Dest.Bucket, ScanOptions{Prefix: cloudJobPrefix, Filter: func(string) bool { return true }}) {
+				if err != nil {
+					if ctx.Err() == nil {
+						logger.Warn("could not look for finished cloud encodes; will try again", Fields{"error": err.Error()})
+					}
+					break
+				}
+				if strings.HasSuffix(obj.Key, "/result.json") {
+					return true
+				}
+			}
+		}
 	}
-	defer res.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
-	if res.StatusCode < 200 || res.StatusCode > 299 {
-		return res.StatusCode, fmt.Errorf("HTTP %d", res.StatusCode)
-	}
-	return res.StatusCode, nil
 }

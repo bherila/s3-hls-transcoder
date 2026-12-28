@@ -237,6 +237,16 @@ func loadConfig(platform Platform, destinationOnly bool) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cloudEncode != nil && cloudEncode.NoFallback {
+		for _, name := range []string{"AUTO_CROP_BACKFILL", "SCENE_BACKFILL", "TRICKPLAY_BACKFILL"} {
+			if os.Getenv(name) == "true" {
+				return nil, fmt.Errorf("%s encodes on the host, which CLOUD_ENCODE_FALLBACK=none rules out", name)
+			}
+		}
+		if reencodeBelow != "" {
+			return nil, fmt.Errorf("REENCODE_BELOW_VERSION encodes on the host, which CLOUD_ENCODE_FALLBACK=none rules out")
+		}
+	}
 
 	return &Config{
 		CloudEncode:             cloudEncode,

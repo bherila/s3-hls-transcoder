@@ -28,6 +28,11 @@ type ServeOptions struct {
 	WakeHTTPToken   string // when set, POST /wake must present it as a bearer token
 	FallbackSeconds int    // poll/safety-net cadence; 0 with no wake source → one-shot
 	Run             RunFunc
+	// Await, for one-shot runs only, blocks until there is a reason for another
+	// pass, and returns false when there is none before its context ends. It is
+	// called while cloud encodes are open, for at most AwaitFor from the start.
+	Await    func(ctx context.Context) bool
+	AwaitFor time.Duration
 }
 
 // IsOneShot reports whether the options select a single cron pass (no wake
@@ -40,6 +45,8 @@ func (o ServeOptions) IsOneShot() bool {
 //
 //   - one-shot (cron): no wake source and FallbackSeconds==0 — run a single
 //     pass and return its summary (callers use it for the process exit code).
+//     While cloud encodes are open it stays (Await), to publish them as they
+//     finish instead of leaving that to the next cron run.
 //   - poll: FallbackSeconds>0, no wake source — run a pass, sleep, repeat.
 //   - wake: RedisURL and/or WakeHTTPAddr set — run a pass, then wait for a wake
 //     request or the FallbackSeconds safety-net timeout, so an upload is picked
@@ -54,7 +61,16 @@ func (o ServeOptions) IsOneShot() bool {
 // the one-shot summary is meaningful.
 func Serve(ctx context.Context, opts ServeOptions) (RunSummary, error) {
 	if opts.IsOneShot() {
-		return opts.Run(ctx), nil
+		wait, stop := context.WithTimeout(ctx, opts.AwaitFor)
+		defer stop()
+		sum := opts.Run(ctx)
+		failed := sum.Failed
+		for opts.Await != nil && sum.Dispatched+sum.Pending > 0 && opts.Await(wait) {
+			sum = opts.Run(ctx)
+			failed += sum.Failed
+		}
+		sum.Failed = failed
+		return sum, nil
 	}
 
 	fallback := opts.FallbackSeconds
