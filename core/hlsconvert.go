@@ -498,40 +498,52 @@ func (t *keyTool) deleteBatch(ctx context.Context, obsolete []types.ObjectIdenti
 func (t *keyTool) stageEncode(ctx context.Context, dir string, md *OutputMetadata, existing bool) (*publishIntent, error) {
 	id := md.ContentID
 	p := &publishIntent{Output: md, Grace: 2 * time.Hour}
-	get := localHLSGetter(dir)
-	master, err := get(ctx, "master.m3u8")
-	if err != nil {
-		return nil, err
-	}
+	var err error
 	if existing {
 		p.Previous, err = t.superseded(ctx, ByIDPrefix(id))
 		if err != nil {
 			return nil, err
 		}
 	}
-	variants := map[string]string{}
-	for _, v := range parseMasterPlaylist(master) {
-		rel := path.Join(path.Dir(v.uri), "index_"+md.Encryption.DK+".m3u8")
-		playlist, err := get(ctx, v.uri)
-		if err != nil {
-			return nil, err
-		}
-		for _, uri := range parseMediaPlaylist(playlist).paths() {
-			p.Staged = append(p.Staged, path.Join(path.Dir(v.uri), uri))
-		}
-		if err = os.Rename(filepath.Join(dir, v.uri), filepath.Join(dir, rel)); err != nil {
-			return nil, err
-		}
-		variants[v.uri] = rel
-		p.Staged = append(p.Staged, rel)
+	var next []byte
+	p.Staged, next, err = tagPlaylists(ctx, dir, md.Encryption.DK)
+	if err != nil {
+		return nil, err
 	}
 	p.Staged = append(p.Staged, "keys/"+md.Encryption.DK+".json")
-	next := rewriteMaster(master, variants)
 	if err = os.WriteFile(filepath.Join(dir, "master.m3u8"), next, 0644); err != nil {
 		return nil, err
 	}
 	p.MasterHash = fmt.Sprintf("%x", sha256.Sum256(next))
 	return p, putJSONObject(ctx, t.client, t.bucket, intentKey(id), p)
+}
+
+// tagPlaylists renames each rendition playlist in dir to index_<tag>.m3u8. It
+// returns the tree's playlists and media, and the master playlist that names
+// them; the one in dir is left as it was.
+func tagPlaylists(ctx context.Context, dir, tag string) (staged []string, master []byte, err error) {
+	get := localHLSGetter(dir)
+	master, err = get(ctx, "master.m3u8")
+	if err != nil {
+		return nil, nil, err
+	}
+	variants := map[string]string{}
+	for _, v := range parseMasterPlaylist(master) {
+		rel := path.Join(path.Dir(v.uri), "index_"+tag+".m3u8")
+		playlist, err := get(ctx, v.uri)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, uri := range parseMediaPlaylist(playlist).paths() {
+			staged = append(staged, path.Join(path.Dir(v.uri), uri))
+		}
+		if err = os.Rename(filepath.Join(dir, v.uri), filepath.Join(dir, rel)); err != nil {
+			return nil, nil, err
+		}
+		variants[v.uri] = rel
+		staged = append(staged, rel)
+	}
+	return staged, rewriteMaster(master, variants), nil
 }
 
 func rewriteMaster(master []byte, variants map[string]string) []byte {
