@@ -338,8 +338,8 @@ which clears the block automatically.
 Two limits produce such a failure for a file that is not broken. A video longer
 than the deployment's `MAX_SOURCE_DURATION_SECONDS` (default six hours) is never
 encoded: check the length when accepting an upload if yours can be longer. A
-video that cannot be encoded within a whole run's time budget is given up after
-the same number of attempts. After raising either limit, an operator deletes
+video that cannot be encoded within `ENCODE_TIMEOUT_SECONDS` (default six hours of
+work) is given up after the same number of attempts. After raising either limit, an operator deletes
 `errors/<source-key>.json` to have the file tried again.
 
 ### How long "processing" lasts
@@ -478,6 +478,9 @@ The two prefixes want opposite policies:
 | `by-id/` media (`*.m4s`, `init_*.mp4`) | Long and immutable. Names are unique to each encode (encoder version + random generation), so the bytes at a key never change.                                               |
 | `by-id/` `*.m3u8`, `metadata.json`     | Short, or revalidated. Rewritten when an output is re-encoded in place (`REENCODE_BELOW_VERSION`, `AUTO_CROP_BACKFILL`); new media is uploaded first and `master.m3u8` last. |
 | `mappings/`                            | Short, or revalidated. A mapping is rewritten when a source is replaced or re-transcoded.                                                                                    |
+
+Don't serve anything else. `cloud-jobs/` ([cloud encoding](./CLOUD_ENCODING.md))
+names source keys, and the lock and failure records are the transcoder's own.
 
 A CDN in front of `by-id/` is worth having: segment requests dominate, and they
 are perfectly cacheable. A re-encode in place never overwrites media, so a client

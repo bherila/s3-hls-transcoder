@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 // runFfmpeg generates or inspects a test clip.
@@ -470,9 +469,9 @@ func TestProcessSourceAppliesTheLimit(t *testing.T) {
 	}
 }
 
-// Running out of budget counts against a source that had the run to itself,
-// and against nothing else.
-func TestBudgetExhaustionCountsOnlyWithAFullBudget(t *testing.T) {
+// Running out of time counts against a source that used up its whole limit,
+// and against nothing else. The run's own budget may end before that.
+func TestRunningOutOfTimeCountsOnlyAtTheEncodeTimeout(t *testing.T) {
 	const key = "videos/first.mp4"
 	untilStopped := func(ctx context.Context) (processOutcome, error) {
 		<-ctx.Done()
@@ -482,33 +481,26 @@ func TestBudgetExhaustionCountsOnlyWithAFullBudget(t *testing.T) {
 		name    string
 		process sourceProcessor
 		counted bool
+		failed  int
 	}{
-		{"whole budget", func(ctx context.Context, _ pairArgs, _ SourceObject) (processOutcome, error) {
+		{"whole limit", func(ctx context.Context, _ pairArgs, _ SourceObject) (processOutcome, error) {
 			return untilStopped(ctx)
-		}, true},
-		{"started late", func(ctx context.Context, a pairArgs, _ SourceObject) (processOutcome, error) {
-			if a.pair.Name == "b" {
-				time.Sleep(300 * time.Millisecond)
-				return outcomeCached, nil
-			}
-			return untilStopped(ctx)
-		}, false},
+		}, true, 1},
 		{"output already plays", func(ctx context.Context, _ pairArgs, _ SourceObject) (processOutcome, error) {
 			_, err := untilStopped(ctx)
 			return outcomeCached, err
-		}, false},
+		}, false, 1},
 		{"finished at the last moment", func(ctx context.Context, _ pairArgs, _ SourceObject) (processOutcome, error) {
 			<-ctx.Done()
 			return outcomeTranscoded, nil
-		}, false},
+		}, false, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
 			opts, f := schedulerFixture(t)
 			opts.Config.ErrorTombstones, opts.Config.TombstoneMaxAttempts = true, 3
 			opts.Config.MaxRuntimeSeconds, opts.Config.BudgetMultiplier = 1, 1
-			if c.counted {
-				opts.Config.MaxRuntimeSeconds = 4 // a slow test machine must still count as an early start
-			}
+			opts.Config.EncodeTimeoutSeconds = 1.5
 			// A second attempt adds to the first.
 			for attempt := 1; attempt <= 2; attempt++ {
 				for k := range f.locks {
@@ -517,22 +509,22 @@ func TestBudgetExhaustionCountsOnlyWithAFullBudget(t *testing.T) {
 					}
 				}
 				next := 0
-				if c.name == "started late" {
-					next = 1
-				}
 				sum := runScheduled(context.Background(), opts, &next, c.process, false)
 				a := pairArgs{pair: opts.Config.Pairs[0], destClient: NewS3Client(opts.Config.Pairs[0].Dest)}
 				tomb, err := ReadTombstone(context.Background(), a.destClient, a.pair.Dest.Bucket, key)
 				if err != nil {
 					t.Fatal(err)
 				}
+				if sum.Failed != c.failed || sum.Processed != 1-c.failed {
+					t.Fatalf("attempt %d: summary %+v", attempt, sum)
+				}
 				if !c.counted {
-					if tomb != nil || sum.Failed != 0 {
-						t.Fatalf("counted: %+v, summary %+v", tomb, sum)
+					if tomb != nil {
+						t.Fatalf("counted: %+v", tomb)
 					}
 					continue
 				}
-				if tomb == nil || tomb.Attempts != attempt || sum.Failed != 1 || !strings.Contains(tomb.Error, "budget") {
+				if tomb == nil || tomb.Attempts != attempt || !strings.Contains(tomb.Error, "ENCODE_TIMEOUT_SECONDS") {
 					t.Fatalf("attempt %d: tombstone %+v, summary %+v", attempt, tomb, sum)
 				}
 			}

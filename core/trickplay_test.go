@@ -81,6 +81,23 @@ func TestTrickplayNewEncode(t *testing.T) {
 			t.Fatalf("crop %+v preview %+v", md.AutoCrop, md.Trickplay)
 		}
 	})
+	t.Run("encrypted", func(t *testing.T) {
+		f := newBackfillFixture(t, AutoCropOff, letterboxedSource(t), nil)
+		f.a.cfg = &Config{Trickplay: true, Ladder: DefaultLadder, MaxRuntimeSeconds: 60, Platform: PlatformLocal}
+		f.a.lockTTLSeconds, f.a.pair.hls = 90, testHLSKeys()
+		if result, err := processSource(context.Background(), f.a, f.source); err != nil || result != outcomeTranscoded {
+			t.Fatalf("encode %v %v", result, err)
+		}
+		m, err := ReadMapping(context.Background(), f.a.destClient, "dest", f.source.Key)
+		if err != nil || m == nil {
+			t.Fatalf("no mapping %v", err)
+		}
+		var md OutputMetadata
+		mustDecodeFake(t, f.fake, "dest", MetadataKey(m.ContentID), &md)
+		if md.Trickplay == nil || md.Encryption.Method != "AES-128" || !f.fake.has("dest", ByIDPrefix(m.ContentID)+md.Trickplay.VTT) {
+			t.Fatalf("metadata %+v", md)
+		}
+	})
 	t.Run("tone mapped HDR", func(t *testing.T) {
 		requireFilter(t, "zscale")
 		src := filepath.Join(t.TempDir(), "hdr.mkv")

@@ -6,13 +6,14 @@ Self-hosted video transcoder. Scans an S3-compatible source bucket and produces 
 
 ## Architecture
 
-A Go library (`core/`) plus three thin worker entrypoints (`cmd/transcoder`, `cmd/framegrabber`, `cmd/imagehasher`). A TypeScript implementation for AWS Lambda and Cloudflare Containers existed until 2026-12-07 and was removed because only the Go workers ran in production.
+A Go library (`core/`) plus thin worker entrypoints (`cmd/transcoder`, `cmd/cloudencoder`, `cmd/framegrabber`, `cmd/imagehasher`). A TypeScript implementation for AWS Lambda and Cloudflare Containers existed until 2026-12-07 and was removed because only the Go workers ran in production.
 
 ```
 .
 ├── core/               # All the real work: config, locks, scan, mappings, ffmpeg and image pipelines
 ├── cmd/                # Worker entrypoints
-├── Dockerfile          # transcoder + framegrabber image
+├── Dockerfile          # transcoder + cloudencoder + framegrabber image
+├── deploy/             # runbook and infrastructure for cloud encoding
 ├── Dockerfile.imagehasher
 ├── PLAN.md  SPEC.md  TESTING.md  FUTURE.md  README.md
 └── docs/
@@ -108,6 +109,8 @@ videos_hls/
     index.json                      ← lookup index for similarity search
   refs/
     <id>.json                       ← reverse index: source keys pointing at <id>
+  cloud-jobs/
+    <id>/job.json, claim.json, upload.json, result.json  ← open cloud encodes (docs/CLOUD_ENCODING.md)
 ```
 
 The `by-id/` directory + `<scheme>:<id>` content IDs leave room for future identifier types (e.g., `psig:` for stronger perceptual matches) without schema migration.
@@ -199,9 +202,9 @@ Three time values, distinct on purpose:
 
 | Value                 | Default              | Purpose                                                                          |
 | --------------------- | -------------------- | -------------------------------------------------------------------------------- |
-| `MAX_RUNTIME_SECONDS` | 3600                 | Hard ceiling on this invocation. Default 3600.                    |
+| `MAX_RUNTIME_SECONDS` | 3600                 | Planned length of a run. Default 3600.                                           |
 | Self-imposed budget   | `MAX_RUNTIME × 0.75` | Checked before each video. If exceeded, finish in-flight, release lock, exit.    |
-| Lock TTL              | `MAX_RUNTIME × 1.5`  | Stale-lock cutoff for crash recovery. Future runs respect lock until TTL passes. |
+| Lock TTL              | `MAX_RUNTIME × 1.5`  | Stale-lock cutoff for crash recovery, renewed while the lock is held. |
 
 **Startup flow**:
 
@@ -213,7 +216,9 @@ Three time values, distinct on purpose:
 **Shutdown flow**:
 
 - Graceful (budget elapsed): DELETE lock, exit.
-- Crash: lock left to expire after TTL.
+- Crash: lock left to expire one TTL after its last renewal.
+
+**Renewal**: a held lock is rewritten four times per TTL (`If-Match`), extending `lockTtlSeconds` from the unchanged `startedAt`. A worker that finds its lock taken, or cannot renew it in time, stops its work.
 
 ### Per-video lease
 
@@ -224,6 +229,8 @@ Redundant under the v1 single-runner global lock, but kept because it lets us sa
 ## Runtime limit
 
 `MAX_RUNTIME_SECONDS` defaults to 3600 and is configurable: budget = 0.75 × max, lock TTL = 1.5 × max. Under a supervisor that restarts the daemon, the runtime cap only bounds a single pass.
+
+The budget stops new work; it does not interrupt an encode. A video that takes longer than the budget would otherwise be encoded from the start by every run and never finish. `ENCODE_TIMEOUT_SECONDS` (default six hours) bounds one source instead, and a source that reaches it is a failed attempt, so `TOMBSTONE_MAX_ATTEMPTS` ends the retries.
 
 ## Configuration (env vars)
 
@@ -300,8 +307,14 @@ Each pair JSON object:
 | `SCENE_BACKFILL_MAX_PER_RUN`  |    no    | `5`                  | Most contents backfilled per run                                              |
 | `MAX_SOURCE_DURATION_SECONDS` |    no    | `21600`              | Go worker: longest source encoded or analysed; `0` = no limit (SPEC §4.3)     |
 | `MAX_RUNTIME_SECONDS`         |    no    | platform default     | Self-imposed runtime budget ceiling                                           |
+| `ENCODE_TIMEOUT_SECONDS`      |    no    | `21600`              | Longest one source may take; it may outlast the budget (SPEC §4.1)            |
 | `LOCK_TTL_MULTIPLIER`         |    no    | `1.5`                | Lock TTL = `MAX_RUNTIME × this`                                               |
 | `BUDGET_MULTIPLIER`           |    no    | `0.75`               | Budget = `MAX_RUNTIME × this`                                                 |
+| `CLOUD_ENCODE_TARGET`         |    no    | —                    | Send new videos to a cloud encoder ([docs](docs/CLOUD_ENCODING.md), which lists the credentials each target needs) |
+| `CLOUD_ENCODE_MAX_JOBS`       |    no    | `2`                  | Most unfinished cloud jobs per destination bucket                             |
+| `CLOUD_ENCODE_TIMEOUT_SECONDS` |   no    | `7200`               | How long a cloud job may take before the host encodes the video itself        |
+| `CLOUD_ENCODE_MAX_SOURCE_BYTES` |  no    | —                    | Larger sources are encoded on the host                                        |
+| `CLOUD_ENCODE_FALLBACK`       |    no    | `host`               | `none` when the host can't encode: failed cloud encodes are sent again        |
 | `PERCEPTUAL_THRESHOLD`        |    no    | `0.95`               | Similarity score required to log an advisory perceptual match                 |
 | `PERCEPTUAL_DRY_RUN`          |    no    | `false`              | Retained for compatibility; perceptual matches are always non-destructive     |
 | `CLEANUP_DELETED_SOURCES`     |    no    | `false`              | If `true`, run a refcount-aware orphan-mapping GC pass each invocation        |
@@ -328,7 +341,7 @@ The Go workers (`cmd/transcoder`, `cmd/imagehasher`, `cmd/framegrabber`) share o
 
 | Mode         | Selected by                           | Behavior                                                                       |
 | ------------ | ------------------------------------- | ------------------------------------------------------------------------------ |
-| **one-shot** | neither wake source, no poll interval | Run a single pass and exit. This is the cron shape.    |
+| **one-shot** | neither wake source, no poll interval | Run a single pass and exit. This is the cron shape. With cloud encoding it waits, within its budget, for the encodes it started. |
 | **poll**     | `POLL_FALLBACK_SECONDS`               | Run a pass, sleep, repeat.                                                     |
 | **wake**     | `REDIS_URL` and/or `WAKE_HTTP_ADDR`   | Run a pass, then wait for a request or the `POLL_FALLBACK_SECONDS` safety net. |
 
@@ -364,3 +377,4 @@ Go unit tests in `core/`, run with `go test ./... -race`; see [TESTING.md](./TES
 - **Conditional PUT (`If-None-Match: *`) for atomic locking.** Supported by R2 and modern S3. Removes the read-then-write race.
 - **Source bucket is read-only.** Never modified or deleted from. We only write to the destination bucket.
 - **Exclusion markers in the source bucket, not a deny-list in the destination.** An app that must keep a source but withdraw it (a moderation rejection under a retention rule) writes `<excludePrefix><sourceKey>.json` beside its uploads. The app already owns that bucket, so it needs no write access to the transcoder's; the transcoder stays read-only there; and the existing cleanup pass reclaims the output by treating the key as deleted, reusing its reference counting instead of adding a second deletion path. Markers are listed once per pass, and a failed listing skips the pair rather than guessing that nothing is excluded.
+- **Cloud encoders encode; the host publishes.** The fingerprint index, reverse references, HLS-encryption publishing and cleanup are read-modify-write and rely on one writer per destination. Splitting at that line lets encodes run in parallel anywhere without a new locking scheme, and a failed cloud attempt falls back to the same code on the host. Every provider is started by one authenticated HTTP call that carries the same two values (`core/clouddispatch.go`), and runs the same encoder.

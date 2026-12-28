@@ -12,9 +12,9 @@ pipeline is active at a time. A tenant with a large backlog therefore cannot
 start a second ffmpeg encode alongside another tenant's encode.
 
 Fairness is per source, not per CPU second. One long video can delay another
-tenant until it finishes or reaches the shared run deadline. In daemon mode the
-next sweep starts with the tenant following the last attempted source, so an
-interrupted long encode or stalled S3 request cannot always take the first turn.
+tenant until it finishes or reaches `ENCODE_TIMEOUT_SECONDS`. In daemon mode the
+next sweep starts with the tenant following the last attempted source, so a
+long encode or stalled S3 request cannot always take the first turn.
 The next tenant is also saved in the first configured output bucket under
 `.scheduler/`, keyed by a hash of the ordered bucket identities. Fresh cron
 processes therefore rotate tenants too. This object contains only a version and
@@ -29,9 +29,8 @@ Each output bucket also holds one `.transcoder.cursor.json` (or
 `.imagehasher.cursor.json`) with the source identity and last source key. These
 private bookkeeping objects must not be exposed through a public media proxy.
 After the shared budget expires, the next scan resumes after the attempted key,
-including expensive interrupted keys and cached prefixes. Reaching EOF clears
-the source cursor: the following scan wraps, retrying interrupted sources and
-discovering new or changed keys behind the cursor. A parent cancellation or
+including keys that failed and cached prefixes. Reaching EOF clears the source
+cursor: the following scan wraps, retrying failed sources and discovering new or changed keys behind the cursor. A parent cancellation or
 SIGTERM saves the last completed key instead, retrying its interrupted source.
 Changing source bucket, endpoint or prefix resets its source cursor. Credential
 rotation does not reset progress.
@@ -151,21 +150,23 @@ ffmpeg processes still consume resources independently.
 - Cleanup runs for a pair after its resumed source scan reaches EOF. It performs
   a separate full-prefix source scan using that pair's credentials and output
   bucket; processing cursors never narrow the live-reference cleanup check.
-- The runtime budget is shared by every pair and includes in-flight work.
-  Set `MAX_RUNTIME_SECONDS × BUDGET_MULTIPLIER` above the longest expected
-  single encode; a video that cannot finish within that budget will be retried
-  after its source scan wraps, and given up after `TOMBSTONE_MAX_ATTEMPTS` runs
-  in which it had at least 90% of the budget. This replaces the previous Go behavior that let an in-flight
-  encode overrun the budget and potentially outlive its lock.
-  Its deadline cancels downloads, S3 calls and subprocesses. Other interrupted
-  work is retried on a later sweep without a failure tombstone; lock release uses a
-  separate bounded contexts. Scheduler finalization allocates up to five seconds
+- The runtime budget (`MAX_RUNTIME_SECONDS × BUDGET_MULTIPLIER`) is shared by
+  every pair. No source starts after it, but a source already being processed is
+  finished. Every held lock is renewed until then, so no other worker can take a
+  pair in the meantime. A source may take up to `ENCODE_TIMEOUT_SECONDS`
+  (default 21600); reaching it cancels its downloads, S3 calls and subprocesses
+  and counts as a failed attempt, so the video is given up after
+  `TOMBSTONE_MAX_ATTEMPTS`. Set it above the longest expected single
+  encode on the host, and remember that it is also how long one video can hold
+  up the other tenants. SIGTERM interrupts the source at once; it is retried on
+  a later sweep without a failure tombstone. Lock release uses separate bounded
+  contexts. Scheduler finalization allocates up to five seconds
   to progress writes and reserves up to five more for individual lock-release
   attempts, so an unavailable destination does not consume every release's
   context. A failed release safely leaves its lock to expire. Scheduler
-  finalization can add up to ten seconds beyond the processing budget, and a
+  finalization can add up to ten seconds beyond the last source, and a
   per-video lease release separately permits up to ten seconds. Allow these
-  margins in the platform runtime limit; retain the default budget/TTL headroom.
+  margins where the platform limits how long a run may last.
 - Polling and a single Redis wake queue or HTTP `/wake` endpoint wake a full
   sweep of all pairs. Wake requests are coalesced signals, not tenant jobs.
   Tenant-specific queues, wake tokens and per-tenant encode policies are not

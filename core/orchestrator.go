@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"time"
@@ -31,6 +32,10 @@ type RunSummary struct {
 	TrickplayBackfilled int `json:"trickplayBackfilled,omitempty"`
 	// Excluded counts sources skipped because an exclusion marker names them.
 	Excluded int `json:"excluded,omitempty"`
+	// Dispatched counts sources sent to the cloud encoder this run; Pending
+	// those waiting for it (CLOUD_ENCODE_TARGET).
+	Dispatched int `json:"dispatched,omitempty"`
+	Pending    int `json:"pending,omitempty"`
 }
 
 type processOutcome int
@@ -41,6 +46,8 @@ const (
 	outcomeCached
 	outcomeLeaseBusy
 	outcomeTombstoned
+	outcomeDispatched
+	outcomePending
 )
 
 // RunOnce runs one fair, globally serial sweep of the configured bucket pairs.
@@ -51,7 +58,9 @@ func RunOnce(ctx context.Context, opts OrchestratorOptions) RunSummary {
 }
 
 type pairArgs struct {
-	pair           BucketPair
+	pair BucketPair
+	// name is the pair's label: its configured name, or "pair-<index>".
+	name           string
 	cfg            *Config
 	logger         *Logger
 	sourceClient   *s3.Client
@@ -63,9 +72,18 @@ type pairArgs struct {
 	// excluded holds the source keys this pass's exclusion markers name
 	// (nil when the pair has no exclude prefix).
 	excluded map[string]bool
+	// cloud holds this pair's cloud encoding jobs (nil when it is off).
+	cloud *cloudQueue
 }
 
-func processSource(ctx context.Context, a pairArgs, source SourceObject) (processOutcome, error) {
+func processSource(ctx context.Context, a pairArgs, source SourceObject) (outcome processOutcome, err error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer func() {
+		if cause := context.Cause(ctx); err != nil && errors.Is(cause, errLockLost) {
+			err = cause // the lease was lost: say so instead of "context canceled"
+		}
+		cancel(nil)
+	}()
 	dest := a.pair.Dest.Bucket
 
 	// 1. Mapping cache check.
@@ -140,6 +158,13 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 		return outcomeTombstoned, nil
 	}
 
+	// A re-encode replaces an output that is live, and is always done here.
+	if a.cloud != nil && !reencode {
+		if outcome, handled, err := a.cloud.offer(ctx, a, source); handled || err != nil {
+			return outcome, err
+		}
+	}
+
 	tempDir, err := os.MkdirTemp("", "transcoder-")
 	if err != nil {
 		return 0, err
@@ -197,107 +222,34 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 		a.logger.Info("per-video lease busy; skipping", Fields{"sourceKey": source.Key, "contentId": contentID})
 		return outcomeLeaseBusy, nil
 	}
+	lease.KeepAlive(cancel)
 	defer releaseAfterRun(lease)
 
-	// 6. Probe, refusing a source longer than MAX_SOURCE_DURATION_SECONDS.
-	maxSeconds := a.cfg.MaxSourceDurationSeconds
-	probe, err := probeLimitedSource(ctx, localSource, maxSeconds)
-	if err != nil {
-		return 0, err
-	}
-	a.logger.Info("probed source", Fields{"sourceKey": source.Key, "width": probe.Width, "height": probe.Height, "rotation": probe.Rotation, "hasAudio": probe.HasAudio, "colorTransfer": probe.ColorTransfer})
-	toneMap := ""
-	if probe.ToneMappable() {
-		toneMap = probe.ColorTransfer
-		a.logger.Info("tone-mapping HDR source to SDR", Fields{"sourceKey": source.Key, "colorTransfer": probe.ColorTransfer, "dolbyVisionProfile": probe.DolbyVisionProfile})
-	} else if probe.IsHDR() {
-		a.logger.Info("HDR source cannot be tone-mapped; encoding as before", Fields{"sourceKey": source.Key, "colorTransfer": probe.ColorTransfer, "dolbyVisionProfile": probe.DolbyVisionProfile})
-	}
-
-	// 7. Black bars (AUTO_CROP), then the effective ladder. A crop keeps the
-	// rungs chosen for the full frame and only drops the bars from each.
-	autoCrop, err := measureAutoCrop(ctx, a, localSource, probe, source.Key, knownCrop)
-	if err != nil {
-		return 0, err
-	}
-	ladder := computeEffectiveLadder(a.cfg.Ladder, probe.Width, probe.Height, probe.BitrateKbps, probe.VideoCodec)
-	var crop *CropBox
-	if autoCrop != nil && a.pair.AutoCrop == AutoCropOn && autoCrop.Crop != nil {
-		crop = autoCrop.Crop
-		autoCrop.Applied = true
-		cropW, cropH := croppedDisplaySize(*crop, probe.FrameWidth, probe.FrameHeight, probe.Width, probe.Height)
-		ladder = croppedLadder(ladder, probe.Width, probe.Height, cropW, cropH)
-		a.logger.Info("removing black bars", Fields{"sourceKey": source.Key, "crop": crop, "frameWidth": probe.FrameWidth, "frameHeight": probe.FrameHeight})
-	}
-
-	// 8. Fingerprint.
-	fp, err := FingerprintVideo(ctx, localSource, 2, maxSeconds)
+	// 6–8. Probe, black bars, ladder and fingerprint.
+	plan, err := planEncode(ctx, a, source.Key, localSource, tempDir, knownCrop)
 	if err != nil {
 		return 0, err
 	}
 
-	// 9. Perceptual matches (advisory only). Fingerprints do not prove that this
-	// source is authorized to affect the matched content, so matches are logged
-	// and recorded in metadata.json for an ownership-aware consumer, but never
-	// used to reuse, repoint, or delete existing output.
-	matches, err := FindPerceptualMatches(ctx, a.destClient, dest, contentID, fp, a.cfg.PerceptualThreshold)
+	// 9. Perceptual matches (advisory only).
+	matches, err := findMatches(ctx, a, source.Key, contentID, plan.fingerprint, sourceMetadata(plan.probe))
 	if err != nil {
 		return 0, err
 	}
-	if len(matches) > 0 {
-		match := matches[0]
-		a.logger.Info("perceptual match", Fields{
-			"sourceKey": source.Key, "matchedContentId": match.ContentID, "similarity": match.Similarity,
-			"stored":                Fields{"width": match.Entry.Width, "height": match.Entry.Height, "videoBitrateKbps": match.Entry.VideoBitrateKbps},
-			"incoming":              Fields{"width": probe.Width, "height": probe.Height, "bitrateKbps": probe.BitrateKbps},
-			"incomingHigherQuality": isHigherQuality(probe, match.Entry),
-			"matchCount":            len(matches),
-			"actedUpon":             false,
-			"reason":                "perceptual matches are advisory unless source ownership can be proven",
-			"dryRun":                a.cfg.PerceptualDryRun,
-		})
-	}
 
-	// 10. Transcode.
+	// 10. Transcode, with optional previews and encryption.
 	outputDir := filepath.Join(tempDir, "hls")
-	a.logger.Info("transcoding", Fields{"sourceKey": source.Key, "rungs": rungNames(ladder)})
-	if err := TranscodeToHLS(ctx, TranscodeOptions{Input: localSource, OutputDir: outputDir, Ladder: ladder, HasAudio: probe.HasAudio, Crop: crop, ToneMapTransfer: toneMap, ConvertToYUV420: probe.NeedsYUV420(), MaxDurationSeconds: maxSeconds, MaxFrameRate: probe.MaxFrameRate}); err != nil {
+	md, err := plan.encode(ctx, a, contentID, outputDir)
+	if err != nil {
 		return 0, err
 	}
-	if err := checkEncodedLength(outputDir, ladder[0].Name, maxSeconds); err != nil {
-		return 0, err
-	}
-
-	// Render optional previews from the final clear rendition. Only move
-	// complete tracks into the upload tree. Preview errors must never
-	// tombstone an otherwise playable source.
-	var track *TrickplayTrack
-	if a.cfg.Trickplay {
-		out := filepath.Join(tempDir, "previews")
-		track, err = renderTrickplay(ctx, localHLSGetter(outputDir), out, a.cfg.TrickplayIntervalSeconds, maxSeconds)
-		if err == nil {
-			err = os.Rename(out, filepath.Join(outputDir, "trickplay"))
-		}
-		if err != nil {
-			track = nil
-			a.logger.Error("trickplay failed; publishing without previews", Fields{"contentId": contentID, "error": err.Error()})
-		}
-	}
+	md.PerceptualMatches = MetadataMatches(matches)
 
 	// 11. Upload HLS tree.
-	encryption, err := a.pair.hls.prepareOutput(ctx, contentID, outputDir)
-	if err != nil {
-		return 0, err
-	}
 	maintenance := keyTool{client: a.destClient, bucket: dest}
-	md := OutputMetadata{
-		Trickplay: track, Encryption: encryption, ContentID: contentID,
-		EncoderVersion: Version, EncodedAt: nowISO(), Source: sourceMetadata(probe),
-		Ladder: ladder, PerceptualMatches: MetadataMatches(matches), AutoCrop: autoCrop, ToneMapped: toneMap != "",
-	}
 	var publish *publishIntent
 	if a.pair.hls.enabled {
-		publish, err = maintenance.stageEncode(ctx, outputDir, &md, exists)
+		publish, err = maintenance.stageEncode(ctx, outputDir, md, exists)
 		if err != nil {
 			return 0, err
 		}
@@ -307,11 +259,10 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	}
 
 	// 12. Fingerprint blob + index.
-	if err := UploadFingerprint(ctx, a.destClient, dest, contentID, SerializeFingerprint(fp)); err != nil {
+	if err := UploadFingerprint(ctx, a.destClient, dest, contentID, SerializeFingerprint(plan.fingerprint)); err != nil {
 		return 0, err
 	}
-	entry := FingerprintIndexEntry{ContentID: contentID, IntervalSeconds: fp.IntervalSeconds, HashCount: len(fp.Hashes), Width: probe.Width, Height: probe.Height, EncodedAt: nowISO(), VideoBitrateKbps: probe.BitrateKbps}
-	if err := UpsertIndexEntry(ctx, a.destClient, dest, entry); err != nil {
+	if err := UpsertIndexEntry(ctx, a.destClient, dest, fingerprintEntry(md, plan.fingerprint)); err != nil {
 		return 0, err
 	}
 
@@ -320,16 +271,12 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 		if err = maintenance.finishPublish(ctx, contentID, publish); err != nil {
 			return 0, err
 		}
-	} else if err := WriteMetadata(ctx, a.destClient, dest, md); err != nil {
+	} else if err := WriteMetadata(ctx, a.destClient, dest, *md); err != nil {
 		return 0, err
 	}
 	// A re-encode overwrites content other keys may already reference, so the
 	// reverse index must be seeded from them rather than started fresh.
-	stamp := ""
-	if autoCrop != nil {
-		stamp = autoCropStamp(a.pair.AutoCrop)
-	}
-	if err := writeMappingWithRefs(ctx, a, buildMapping(source, a.pair, contentID, stamp), existing, reencode); err != nil {
+	if err := writeMappingWithRefs(ctx, a, buildMapping(source, a.pair, contentID, encodedCropStamp(a, md)), existing, reencode); err != nil {
 		return 0, err
 	}
 	a.logger.Info("transcode complete", Fields{"sourceKey": source.Key, "contentId": contentID})
@@ -339,11 +286,146 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	// here leaves it without suggestions (a later backfill can add them) and
 	// never fails the source.
 	if a.cfg.SceneAnalysis {
-		if err := publishSceneAnalysis(ctx, a, contentID, localSource, probe.DurationSeconds, tempDir, a.pair.hls.reader(contentID, localHLSGetter(outputDir)), &md); err != nil && ctx.Err() == nil {
+		if err := publishSceneAnalysis(ctx, a, contentID, localSource, plan.probe.DurationSeconds, tempDir, a.pair.hls.reader(contentID, localHLSGetter(outputDir)), md); err != nil && ctx.Err() == nil {
 			a.logger.Error("scene analysis failed; output published without it", Fields{"sourceKey": source.Key, "contentId": contentID, "error": err.Error()})
 		}
 	}
 	return outcomeTranscoded, nil
+}
+
+// encodePlan is everything measured from a local source before it is encoded.
+// Planning and encoding touch no shared bucket state, so they may run on any
+// machine; matching and publishing need the destination lock.
+type encodePlan struct {
+	localSource, tempDir, sourceKey string
+	probe                           *ProbeResult
+	toneMap                         string
+	autoCrop                        *AutoCropResult
+	crop                            *CropBox
+	ladder                          []LadderRung
+	fingerprint                     *VideoFingerprint
+}
+
+// planEncode probes the source, refusing one longer than
+// MAX_SOURCE_DURATION_SECONDS, measures its black bars (AUTO_CROP), picks the
+// ladder and fingerprints it.
+func planEncode(ctx context.Context, a pairArgs, sourceKey, localSource, tempDir string, knownCrop *AutoCropResult) (*encodePlan, error) {
+	probe, err := probeLimitedSource(ctx, localSource, a.cfg.MaxSourceDurationSeconds)
+	if err != nil {
+		return nil, err
+	}
+	p := &encodePlan{localSource: localSource, tempDir: tempDir, sourceKey: sourceKey, probe: probe}
+	a.logger.Info("probed source", Fields{"sourceKey": sourceKey, "width": probe.Width, "height": probe.Height, "rotation": probe.Rotation, "hasAudio": probe.HasAudio, "colorTransfer": probe.ColorTransfer})
+	if probe.ToneMappable() {
+		p.toneMap = probe.ColorTransfer
+		a.logger.Info("tone-mapping HDR source to SDR", Fields{"sourceKey": sourceKey, "colorTransfer": probe.ColorTransfer, "dolbyVisionProfile": probe.DolbyVisionProfile})
+	} else if probe.IsHDR() {
+		a.logger.Info("HDR source cannot be tone-mapped; encoding as before", Fields{"sourceKey": sourceKey, "colorTransfer": probe.ColorTransfer, "dolbyVisionProfile": probe.DolbyVisionProfile})
+	}
+
+	// A crop keeps the rungs chosen for the full frame and only drops the bars
+	// from each.
+	if p.autoCrop, err = measureAutoCrop(ctx, a, localSource, probe, sourceKey, knownCrop); err != nil {
+		return nil, err
+	}
+	p.ladder = computeEffectiveLadder(a.cfg.Ladder, probe.Width, probe.Height, probe.BitrateKbps, probe.VideoCodec)
+	if p.autoCrop != nil && a.pair.AutoCrop == AutoCropOn && p.autoCrop.Crop != nil {
+		p.crop = p.autoCrop.Crop
+		p.autoCrop.Applied = true
+		cropW, cropH := croppedDisplaySize(*p.crop, probe.FrameWidth, probe.FrameHeight, probe.Width, probe.Height)
+		p.ladder = croppedLadder(p.ladder, probe.Width, probe.Height, cropW, cropH)
+		a.logger.Info("removing black bars", Fields{"sourceKey": sourceKey, "crop": p.crop, "frameWidth": probe.FrameWidth, "frameHeight": probe.FrameHeight})
+	}
+
+	if p.fingerprint, err = FingerprintVideo(ctx, localSource, 2, a.cfg.MaxSourceDurationSeconds); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// encode writes the finished HLS tree to outputDir, encrypted if the pair asks
+// for it, and returns its metadata without the perceptual matches.
+func (p *encodePlan) encode(ctx context.Context, a pairArgs, contentID, outputDir string) (*OutputMetadata, error) {
+	a.logger.Info("transcoding", Fields{"sourceKey": p.sourceKey, "rungs": rungNames(p.ladder)})
+	if err := TranscodeToHLS(ctx, TranscodeOptions{
+		Input: p.localSource, OutputDir: outputDir, Ladder: p.ladder, HasAudio: p.probe.HasAudio,
+		Crop: p.crop, ToneMapTransfer: p.toneMap, ConvertToYUV420: p.probe.NeedsYUV420(),
+		MaxDurationSeconds: a.cfg.MaxSourceDurationSeconds, MaxFrameRate: p.probe.MaxFrameRate,
+	}); err != nil {
+		return nil, err
+	}
+	if err := checkEncodedLength(outputDir, p.ladder[0].Name, a.cfg.MaxSourceDurationSeconds); err != nil {
+		return nil, err
+	}
+
+	// Render optional previews from the final clear rendition. Preview errors
+	// must never tombstone an otherwise playable source.
+	previews := filepath.Join(p.tempDir, "previews")
+	var track *TrickplayTrack
+	var trackErr error
+	if a.cfg.Trickplay {
+		track, trackErr = renderTrickplay(ctx, localHLSGetter(outputDir), previews, a.cfg.TrickplayIntervalSeconds, a.cfg.MaxSourceDurationSeconds)
+	}
+
+	encryption, err := a.pair.hls.prepareOutput(ctx, contentID, outputDir)
+	if err != nil {
+		return nil, err
+	}
+	// Previews stay in the clear, and prepareOutput refuses clear files in the
+	// tree it encrypts. Only a complete track is moved into the tree.
+	if track != nil {
+		if trackErr = os.Rename(previews, filepath.Join(outputDir, "trickplay")); trackErr != nil {
+			track = nil
+		}
+	}
+	if trackErr != nil {
+		a.logger.Error("trickplay failed; publishing without previews", Fields{"contentId": contentID, "error": trackErr.Error()})
+	}
+	return &OutputMetadata{
+		Trickplay: track, Encryption: encryption, ContentID: contentID,
+		EncoderVersion: Version, EncodedAt: nowISO(), Source: sourceMetadata(p.probe),
+		Ladder: p.ladder, AutoCrop: p.autoCrop, ToneMapped: p.toneMap != "",
+	}, nil
+}
+
+// findMatches looks up perceptual matches. Fingerprints do not prove that this
+// source is authorized to affect the matched content, so matches are logged
+// and recorded in metadata.json for an ownership-aware consumer, but never
+// used to reuse, repoint, or delete existing output.
+func findMatches(ctx context.Context, a pairArgs, sourceKey, contentID string, fp *VideoFingerprint, incoming MetadataSource) ([]PerceptualMatch, error) {
+	matches, err := FindPerceptualMatches(ctx, a.destClient, a.pair.Dest.Bucket, contentID, fp, a.cfg.PerceptualThreshold)
+	if err != nil {
+		return nil, err
+	}
+	if len(matches) > 0 {
+		match := matches[0]
+		a.logger.Info("perceptual match", Fields{
+			"sourceKey": sourceKey, "matchedContentId": match.ContentID, "similarity": match.Similarity,
+			"stored":                Fields{"width": match.Entry.Width, "height": match.Entry.Height, "videoBitrateKbps": match.Entry.VideoBitrateKbps},
+			"incoming":              Fields{"width": incoming.Width, "height": incoming.Height, "bitrateKbps": incoming.BitrateKbps},
+			"incomingHigherQuality": isHigherQuality(incoming, match.Entry),
+			"matchCount":            len(matches),
+			"actedUpon":             false,
+			"reason":                "perceptual matches are advisory unless source ownership can be proven",
+			"dryRun":                a.cfg.PerceptualDryRun,
+		})
+	}
+	return matches, nil
+}
+
+func fingerprintEntry(md *OutputMetadata, fp *VideoFingerprint) FingerprintIndexEntry {
+	return FingerprintIndexEntry{
+		ContentID: md.ContentID, IntervalSeconds: fp.IntervalSeconds, HashCount: len(fp.Hashes),
+		Width: md.Source.Width, Height: md.Source.Height, EncodedAt: nowISO(), VideoBitrateKbps: md.Source.BitrateKbps,
+	}
+}
+
+// encodedCropStamp is the mapping's AUTO_CROP stamp for a new encode.
+func encodedCropStamp(a pairArgs, md *OutputMetadata) string {
+	if md.AutoCrop == nil {
+		return ""
+	}
+	return autoCropStamp(a.pair.AutoCrop)
 }
 
 // localHLSGetter reads a tree that has not been uploaded yet.
@@ -374,6 +456,15 @@ func (a pairArgs) noteCachedSource(source SourceObject, m SourceMapping) {
 // then scenes.json, then metadata.json with the pointer, in that order. hls
 // reads the published tree, to put times on the playback timeline.
 func publishSceneAnalysis(ctx context.Context, a pairArgs, contentID, localSource string, durationSeconds float64, workDir string, hls hlsObjectGetter, md *OutputMetadata) error {
+	if err := uploadSceneAnalysis(ctx, a, contentID, localSource, durationSeconds, workDir, hls, md); err != nil {
+		return err
+	}
+	return WriteMetadata(ctx, a.destClient, a.pair.Dest.Bucket, *md)
+}
+
+// uploadSceneAnalysis does all of publishSceneAnalysis but the commit: it sets
+// the pointer in md for the caller to write.
+func uploadSceneAnalysis(ctx context.Context, a pairArgs, contentID, localSource string, durationSeconds float64, workDir string, hls hlsObjectGetter, md *OutputMetadata) error {
 	dest := a.pair.Dest.Bucket
 	actx, cancel := context.WithTimeout(ctx, sceneAnalysisTimeout(durationSeconds))
 	defer cancel()
@@ -399,10 +490,7 @@ func publishSceneAnalysis(ctx context.Context, a pairArgs, contentID, localSourc
 		return err
 	}
 	md.Analysis = &OutputAnalysis{Scenes: &SceneAnalysisRef{Key: SceneAnalysisKey, DetectorVersion: SceneDetectorVersion}}
-	if err := WriteMetadata(ctx, a.destClient, dest, *md); err != nil {
-		return err
-	}
-	a.logger.Info("scene analysis published", Fields{
+	a.logger.Info("scene analysis uploaded", Fields{
 		"contentId": contentID, "cuts": len(analysis.Cuts), "blackSegments": len(analysis.BlackSegments),
 		"truncated": analysis.Truncated, "durationMs": time.Since(started).Milliseconds(),
 	})
@@ -555,14 +643,14 @@ func buildMapping(source SourceObject, pair BucketPair, contentID, autoCropCheck
 	}
 }
 
-func isHigherQuality(probe *ProbeResult, stored FingerprintIndexEntry) bool {
-	in := probe.Width * probe.Height
+func isHigherQuality(incoming MetadataSource, stored FingerprintIndexEntry) bool {
+	in := incoming.Width * incoming.Height
 	st := stored.Width * stored.Height
 	if in != st {
 		return in > st
 	}
-	if probe.BitrateKbps != nil && stored.VideoBitrateKbps != nil {
-		return *probe.BitrateKbps > *stored.VideoBitrateKbps
+	if incoming.BitrateKbps != nil && stored.VideoBitrateKbps != nil {
+		return *incoming.BitrateKbps > *stored.VideoBitrateKbps
 	}
 	return false
 }

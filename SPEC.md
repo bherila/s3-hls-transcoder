@@ -59,9 +59,10 @@ Source-vs-source and dest-vs-dest sharing _is_ allowed.
 │       └── .processing                             ← per-video lease (transient)
 ├── mappings/
 │   └── <source-key-verbatim>.json                  ← source → contentId pointer
-└── fingerprints/
-    ├── index.json                                  ← perceptual lookup index
-    └── <contentId>.bin                             ← raw fingerprint bytes
+├── fingerprints/
+│   ├── index.json                                  ← perceptual lookup index
+│   └── <contentId>.bin                             ← raw fingerprint bytes
+└── cloud-jobs/<id>/                                ← open cloud encodes (transient, private)
 ```
 
 Key invariants:
@@ -116,6 +117,7 @@ Strict sequence. Steps numbered for cross-reference; side effects called out exp
       - Held but stale (past TTL) → DELETE and re-PUT atomically; if a third worker beat us, return.
    2. **Scan source bucket** with pagination. If the pair has an exclude prefix, its exclusion markers are listed first (§1.1a); a failure there skips the rest of this pair for the pass, cleanup included. For each video key, in listing order (an excluded key is skipped and counted as `excluded`):
       1. **Mapping cache check.** GET `<dest>/mappings/<source-key>.json`. If it exists with matching `sourceEtag` AND `sourceSize` → skip (counted as `cached`) — unless `REENCODE_BELOW_VERSION` is set and the mapping's `encoderVersion` is older, in which case the source is downloaded to a temporary file, probed, and either restamped (output already correct: layout right, and not an HDR source that lacks tone mapping) or re-encoded (step 3 is then skipped for it). A source whose tombstone (§4.2) has reached the attempt ceiling is not checked again, here or for black bars, and stays `cached`. See PLAN.md "Re-encoding outputs from older encoders". _(Go worker only.)_ With `AUTO_CROP_BACKFILL=true`, a hit whose mapping lacks the current AUTO_CROP stamp is checked for black bars instead (§6c) and re-encoded only if it needs cropping.
+      1a. **Cloud encoding** (only with `CLOUD_ENCODE_TARGET`, and not for a re-encode): the source is sent to a cloud encoder (counted as `dispatched`) or waits for one (`pending`), and the steps below do not run on the host. After one failed cloud attempt they do, unless `CLOUD_ENCODE_FALLBACK=none`, which counts the failure toward the tombstone and sends the source again. Finished cloud encodes are published at the start of the pair's next pass, before its scan. See [docs/CLOUD_ENCODING.md](./docs/CLOUD_ENCODING.md).
       2. **Stream-and-hash.** Single GET of source bytes; in parallel compute SHA-256 of bytes and write to a temp file.
       3. **Byte-hash dedup.** If `<dest>/by-id/sha256:<hash>/master.m3u8` exists → write mapping pointing at it (counted as `deduped`); skip transcode.
       4. **Acquire per-video lease** at `<dest>/by-id/sha256:<hash>/.processing` via conditional PUT.
@@ -137,11 +139,11 @@ Strict sequence. Steps numbered for cross-reference; side effects called out exp
    4. **Scene backfill** (Go worker, only if `SCENE_BACKFILL=true`), after every pair's sweep and while the pair locks are still held: see §6a.
    5. **Release global lock** (DELETE `.transcoder.lock`).
 
-3. After all pairs complete, return a summary `{ processed, cached, deduped, busy, failed, durationMs }` (plus `excluded` when exclusion markers are configured).
+3. After all pairs complete, return a summary `{ processed, cached, deduped, busy, failed, durationMs }` (plus `excluded` when exclusion markers are configured, and `dispatched` and `pending` with cloud encoding).
 
 ### 4.1 Budget exit
 
-The budget is shared across all pairs. The Go worker additionally applies a context deadline to in-flight S3 work and subprocesses, releases locks and persists progress with a separate ten-second bounded context, and does not tombstone interrupted sources, with one exception: a source that started with at least 90% of the budget left and did not finish within it counts as one failed attempt (an error tombstone and `failed`; only a log line with `ERROR_TOMBSTONES=false`), because the next run would end the same way. A source that started later, one stopped by a shutdown, and a check of content whose output already plays (§6c) are not counted. The tombstone is written within a further five seconds. Durable tenant rotation starts the next daemon sweep or fresh cron process with the pair following the last turn. Per-destination source checkpoints resume using ordered `ListObjectsV2`/`StartAfter`: budget interruption advances past the attempted source until EOF wraps, while parent cancellation retries the interrupted source. Cleanup always performs its own full-prefix scan. See [multi-tenant operation](./docs/MULTI_TENANT.md) for cursor identity, storage and compatibility.
+The budget is shared across all pairs. It decides when a run stops starting work: no source, listing, cleanup or backfill begins after it, and listings, cleanups and backfills in progress are cancelled. A source already being processed is finished, however long it takes, up to `ENCODE_TIMEOUT_SECONDS`; its locks are renewed meanwhile (§7). Reaching that limit counts as a failed attempt at the source (§4.2), because the next run would end the same way; a check of content whose output already plays (§6c) is not counted. A signal (SIGTERM) or a lost lock interrupts the source instead, without a tombstone. Locks are released and progress is persisted with a separate ten-second bounded context. Durable tenant rotation starts the next daemon sweep or fresh cron process with the pair following the last turn. Per-destination source checkpoints resume using ordered `ListObjectsV2`/`StartAfter`: a run ended by its budget resumes after the last source it attempted, while a run ended by a signal retries the interrupted source. Cleanup always performs its own full-prefix scan. See [multi-tenant operation](./docs/MULTI_TENANT.md) for cursor identity, storage and compatibility.
 
 ### 4.2 Failure handling
 
@@ -314,21 +316,24 @@ the usual last-reference cleanup of the content prefix.
 - **At most one runner per (endpoint, dest bucket) pair** is permitted at a time, enforced by the global lock at `.transcoder.lock`.
 - **Per-video leases** at `by-id/<contentId>/.processing` are redundant under the v1 single-runner global lock but are written and respected anyway. This keeps the data layout forward-compatible with a future `MAX_CONCURRENCY > 1`. The lease body's `purpose` is `transcode` (new encodes and re-encodes) or `scene-analysis` / `trickplay` (backfills); the frame worker reads it but never takes the lease (§6b).
 - **Cron tick collisions are safe.** A late tick that overlaps an in-progress run sees the global lock and exits cleanly without writing anything.
-- **Crash recovery** is bounded by `lockTtlSeconds` (default `MAX_RUNTIME × 1.5`). After that window, the next tick reclaims the stale lock.
+- **Locks are renewed while they are held.** The transcoder and the image worker rewrite the global lock, and the transcoder its per-video lease, four times per lock TTL with `If-Match`. `startedAt` does not change; `lockTtlSeconds` grows so that the lock ends one TTL after the renewal. An encode can therefore outlast the TTL without another worker taking its lock.
+- **A lost lock stops the work.** If another worker holds the lock, or it could not be renewed until a quarter of the TTL was left, the source in progress is cancelled and nothing more is written. It counts as `failed`, gets no tombstone, and is retried on a later run. Losing a pair's global lock ends that pair for the run; other pairs continue.
+- **Crash recovery** is bounded by the lock TTL (default `MAX_RUNTIME × 1.5`), measured from the last renewal. After that window, the next tick reclaims the stale lock.
 
 ---
 
 ## 8. Time budgets
 
-Three values, all derived from `MAX_RUNTIME_SECONDS`:
+Four values:
 
 | Value                 | Formula                             | Default | Purpose                                               |
 | --------------------- | ----------------------------------- | ----------------------------- | ----------------------------------------------------- |
-| `MAX_RUNTIME_SECONDS` | fixed default                       | 3600                          | Hard ceiling on a single invocation.                  |
-| Self-imposed budget   | `MAX_RUNTIME × BUDGET_MULTIPLIER`   | 2700 (×0.75)                  | Soft cutoff that ends the per-video loop cleanly.     |
+| `MAX_RUNTIME_SECONDS` | fixed default                       | 3600                          | Planned length of a run; the next two derive from it. |
+| Self-imposed budget   | `MAX_RUNTIME × BUDGET_MULTIPLIER`   | 2700 (×0.75)                  | No new source is started after it.                    |
 | Lock TTL              | `MAX_RUNTIME × LOCK_TTL_MULTIPLIER` | 5400 (×1.5)                   | Stale-lock cutoff for crash recovery by the next run. |
+| `ENCODE_TIMEOUT_SECONDS` | fixed default                    | 21600                         | Limit on the work on one source.                      |
 
-Budget < runtime < lock-TTL is invariant. Setting multipliers that violate this ordering will cause the lock to be re-claimed before a healthy worker has finished.
+All must be greater than 0. A run can last up to budget + `ENCODE_TIMEOUT_SECONDS`. Where the platform stops a run after a fixed time, set both so that their sum fits.
 
 ---
 

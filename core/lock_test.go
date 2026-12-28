@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,6 +30,7 @@ type lockS3Fake struct {
 	objects  map[string]lockObject
 	afterGet func(key string)
 	getOnce  sync.Once
+	failPut  bool
 }
 
 func newLockS3Client(t *testing.T, fake *lockS3Fake) (*s3.Client, func()) {
@@ -75,6 +77,14 @@ func (f *lockS3Fake) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "precondition failed", http.StatusPreconditionFailed)
 				return
 			}
+		}
+		if match := r.Header.Get("If-Match"); match != "" && match != f.objects[key].etag {
+			http.Error(w, "precondition failed", http.StatusPreconditionFailed)
+			return
+		}
+		if f.failPut {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
 		}
 		f.objects[key] = lockObject{body: body, etag: etagFor(body)}
 		w.WriteHeader(http.StatusOK)
@@ -145,5 +155,100 @@ func TestStaleTakeoverDoesNotDeleteFreshLockAfterRead(t *testing.T) {
 	}
 	if got := fake.workerID(GlobalLockKey); got != "fresh" {
 		t.Fatalf("stale takeover deleted or changed fresh lock, got worker %q", got)
+	}
+}
+
+func acquireTestLock(t *testing.T, client *s3.Client, ttlSeconds float64) *LockHandle {
+	t.Helper()
+	lock, err := AcquireLock(context.Background(), AcquireOptions{Client: client, Bucket: "bucket", LockTTLSeconds: ttlSeconds, Logger: NewLogger(LevelError)})
+	if err != nil || lock == nil {
+		t.Fatalf("acquire: %v, %v", lock, err)
+	}
+	return lock
+}
+
+func TestRenewExtendsTheLockFromItsOriginalStart(t *testing.T) {
+	ctx := context.Background()
+	fake := &lockS3Fake{}
+	client, closeServer := newLockS3Client(t, fake)
+	defer closeServer()
+	lock := acquireTestLock(t, client, 60)
+	// The work began an hour ago; the lock has 60 seconds from now.
+	started := time.Now().Add(-time.Hour)
+	fake.putLock(GlobalLockKey, lock.WorkerID, started, 3601)
+	if err := lock.renew(ctx); err != nil {
+		t.Fatal(err)
+	}
+	body, err := readLock(ctx, client, "bucket", GlobalLockKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body.StartedAt != started.UTC().Format(time.RFC3339Nano) {
+		t.Fatalf("startedAt moved to %s", body.StartedAt)
+	}
+	if !body.live(time.Now().Add(55*time.Second)) || body.live(time.Now().Add(65*time.Second)) {
+		t.Fatalf("ttl = %v, want it to end about a minute from now", body.LockTTLSeconds)
+	}
+}
+
+func TestKeepAliveReportsALockHeldByAnotherWorker(t *testing.T) {
+	fake := &lockS3Fake{}
+	client, closeServer := newLockS3Client(t, fake)
+	defer closeServer()
+	lock := acquireTestLock(t, client, 0.2)
+	fake.putLock(GlobalLockKey, "successor", time.Now(), 60)
+	lost := make(chan error, 1)
+	lock.KeepAlive(func(err error) { lost <- err })
+	select {
+	case err := <-lost:
+		if !errors.Is(err, errLockLost) {
+			t.Fatalf("cause = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("loss was not reported")
+	}
+	lock.Release(context.Background())
+	if got := fake.workerID(GlobalLockKey); got != "successor" {
+		t.Fatalf("lock now held by %q", got)
+	}
+}
+
+func TestKeepAliveGivesUpBeforeAnUnrenewableLockExpires(t *testing.T) {
+	fake := &lockS3Fake{}
+	client, closeServer := newLockS3Client(t, fake)
+	defer closeServer()
+	const ttl = 2 * time.Second
+	taken := time.Now()
+	lock := acquireTestLock(t, client, ttl.Seconds())
+	fake.mu.Lock()
+	fake.failPut = true
+	fake.mu.Unlock()
+	lost := make(chan error, 1)
+	lock.KeepAlive(func(err error) { lost <- err })
+	defer lock.Release(context.Background())
+	select {
+	case err := <-lost:
+		if !errors.Is(err, errLockLost) {
+			t.Fatalf("cause = %v", err)
+		}
+		if age := time.Since(taken); age < ttl/2 || age >= ttl {
+			t.Fatalf("reported after %s of a %s lock", age, ttl)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("loss was not reported")
+	}
+}
+
+func TestReleaseStopsRenewal(t *testing.T) {
+	fake := &lockS3Fake{}
+	client, closeServer := newLockS3Client(t, fake)
+	defer closeServer()
+	lock := acquireTestLock(t, client, 0.08)
+	lock.KeepAlive(func(err error) { t.Errorf("released lock reported lost: %v", err) })
+	time.Sleep(100 * time.Millisecond)
+	lock.Release(context.Background())
+	time.Sleep(60 * time.Millisecond)
+	if got := fake.workerID(GlobalLockKey); got != "" {
+		t.Fatalf("lock survived release, held by %q", got)
 	}
 }

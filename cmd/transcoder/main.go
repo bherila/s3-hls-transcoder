@@ -2,7 +2,8 @@
 // environment (see core.Serve):
 //
 //   - one-shot (cron): no wake source and no POLL_FALLBACK_SECONDS — run a
-//     single pass and exit (non-zero if any source failed).
+//     single pass and exit (non-zero if any source failed). With cloud
+//     encoding on, it stays within its budget to publish what it sent out.
 //   - poll: POLL_FALLBACK_SECONDS set, no wake source — run a pass, sleep,
 //     repeat.
 //   - wake (recommended co-located with the app): REDIS_URL and/or
@@ -19,6 +20,7 @@ import (
 	"os/signal"
 	"strconv"
 	"syscall"
+	"time"
 
 	"github.com/bherila/s3-hls-transcoder/core"
 )
@@ -47,6 +49,8 @@ func main() {
 		WakeHTTPToken:   os.Getenv("WAKE_HTTP_TOKEN"),
 		FallbackSeconds: envInt("POLL_FALLBACK_SECONDS", 0),
 		Run:             core.NewTranscoderRunner(core.OrchestratorOptions{Config: cfg, Logger: logger}),
+		Await:           func(ctx context.Context) bool { return core.AwaitCloudResult(ctx, cfg, logger) },
+		AwaitFor:        time.Duration(core.ComputeBudgetSeconds(cfg.MaxRuntimeSeconds, cfg.BudgetMultiplier) * float64(time.Second)),
 	}
 
 	sum, err := core.Serve(ctx, opts)

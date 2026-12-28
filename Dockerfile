@@ -14,7 +14,9 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -trimpath -ldflags="-s -w" -o /out/framegrabber ./cmd/framegrabber && \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    go build -trimpath -ldflags="-s -w" -o /out/hlskeys ./cmd/hlskeys
+    go build -trimpath -ldflags="-s -w" -o /out/hlskeys ./cmd/hlskeys && \
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
+    go build -trimpath -ldflags="-s -w" -o /out/cloudencoder ./cmd/cloudencoder
 
 FROM alpine:3.24
 RUN apk add --no-cache ffmpeg ca-certificates tini
@@ -23,5 +25,8 @@ COPY --from=build /out/transcoder /usr/local/bin/transcoder
 # --entrypoint /sbin/tini <image> -- /usr/local/bin/framegrabber
 COPY --from=build /out/framegrabber /usr/local/bin/framegrabber
 COPY --from=build /out/hlskeys /usr/local/bin/hlskeys
+# Encodes single videos in a cloud (docs/CLOUD_ENCODING.md); run it with
+# --entrypoint /sbin/tini <image> -- /usr/local/bin/cloudencoder
+COPY --from=build /out/cloudencoder /usr/local/bin/cloudencoder
 # tini reaps zombies and forwards SIGTERM so docker stop / k8s drains cleanly.
 ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/transcoder"]

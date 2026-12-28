@@ -96,11 +96,12 @@ When it runs:
 | Soon after an upload | `WAKE_HTTP_ADDR` with `WAKE_HTTP_TOKEN`, or `REDIS_URL`; polling stays as the backstop |
 
 Bind the wake address to a private interface. `MAX_RUNTIME_SECONDS` × `BUDGET_MULTIPLIER` (3600 ×
-0.75 by default) must be longer than the slowest single video takes, or that video never finishes and is given up
-after three full runs.
+0.75 by default) only limits when a run starts another video; one already being encoded is finished.
+`ENCODE_TIMEOUT_SECONDS` (21600, six hours) limits one video. It must be longer than the slowest one
+takes, or that video is given up after three attempts.
 
 `MAX_SOURCE_DURATION_SECONDS` (21600, six hours) is the longest video accepted, for the whole worker.
-Ask the user how long their videos get. Raise it only together with the run budget above; `0` removes
+Ask the user how long their videos get. Raise it only together with `ENCODE_TIMEOUT_SECONDS`; `0` removes
 it, which suits only a bucket where every uploader is trusted. Outputs that already exist are kept.
 
 `REENCODE_BELOW_VERSION` and `AUTO_CROP_BACKFILL` download every older original once to check it, and
@@ -141,7 +142,7 @@ a bucket that is already full: tell the user before starting.
 | A video is never picked up | Its prefix, its extension, then whether an error file exists |
 | `errors/<object key>.json` in the output bucket | Its `error`. After three attempts it is left alone until the file changes |
 | An `error` naming `MAX_SOURCE_DURATION_SECONDS` | The video is longer than the limit. Raise it, restart, and delete that error file |
-| An `error` about the run budget | The video had a whole run and did not finish: raise `MAX_RUNTIME_SECONDS` or the CPU limit, then delete that error file |
+| An `error` naming `ENCODE_TIMEOUT_SECONDS` | The video did not finish in that time: raise it or the CPU limit, then delete that error file |
 | `skipping tombstoned source` | The same |
 | A one-shot run exits with 1 | At least one video failed; the others may be fine |
 | It is transcoded but does not play | The application's access, the output bucket's CORS, encryption |

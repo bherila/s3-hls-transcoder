@@ -101,10 +101,7 @@ func RunHLSKeys(ctx context.Context, args []string) error {
 	}
 	matched := false
 	for i, p := range cfg.Pairs {
-		name := p.Name
-		if name == "" {
-			name = fmt.Sprintf("pair-%d", i)
-		}
+		name := pairName(p, i)
 		if opts.pair != "" && opts.pair != name {
 			continue
 		}

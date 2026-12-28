@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
 	"os"
 	"time"
@@ -51,11 +53,122 @@ type LockHandle struct {
 	bucket   string
 	key      string
 	logger   *Logger
+	// ttl is how long the lock outlives its last write; stopRenewing ends
+	// KeepAlive, if it was started.
+	ttl          time.Duration
+	stopRenewing func()
 }
 
-// Release deletes the lock object. Best-effort: a failure is logged and the
-// lock is left to expire after its TTL.
+// errLockLost means another worker took the lock, or it could not be renewed
+// before it expired. Its holder must stop writing.
+var errLockLost = errors.New("lock lost")
+
+// KeepAlive renews the lock until Release, so work may outlive the TTL it was
+// taken with while a crashed worker's lock still expires. It renews four times
+// per TTL, so a few failed attempts are harmless. If the lock is lost, lost is
+// called once with a cause wrapping errLockLost.
+func (h *LockHandle) KeepAlive(lost func(error)) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	h.stopRenewing = func() {
+		cancel()
+		<-done
+	}
+	interval := h.ttl / 4
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		expiresAt := time.Now().Add(h.ttl)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			attemptedAt := time.Now()
+			rctx, stop := context.WithTimeout(ctx, min(interval, 30*time.Second))
+			err := h.renew(rctx)
+			stop()
+			if ctx.Err() != nil {
+				return
+			}
+			if err == nil {
+				expiresAt = attemptedAt.Add(h.ttl)
+				continue
+			}
+			h.logger.Warn("failed to renew lock", Fields{"key": h.key, "workerId": h.WorkerID, "error": err.Error()})
+			if !errors.Is(err, errLockLost) && time.Until(expiresAt) > interval {
+				continue
+			}
+			if !errors.Is(err, errLockLost) {
+				err = fmt.Errorf("%w: %s could not be renewed before it expires: %w", errLockLost, h.key, err)
+			}
+			lost(err)
+			return
+		}
+	}()
+}
+
+// renew extends the lock to a full TTL from now. startedAt keeps saying when
+// the work began, so the extension goes into lockTtlSeconds, which every
+// reader measures from startedAt.
+func (h *LockHandle) renew(ctx context.Context) error {
+	body, etag, err := h.readOwn(ctx)
+	if err != nil {
+		return err
+	}
+	startedAt, err := time.Parse(time.RFC3339Nano, body.StartedAt)
+	if err != nil {
+		return err
+	}
+	expiresAt := time.Now().UTC().Add(h.ttl)
+	body.LockTTLSeconds = math.Ceil(expiresAt.Sub(startedAt).Seconds())
+	body.ExpectedEndBy = expiresAt.Format(time.RFC3339Nano)
+	data, err := json.MarshalIndent(body, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = h.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(h.bucket), Key: aws.String(h.key),
+		Body: bytes.NewReader(data), ContentType: aws.String("application/json"), IfMatch: etag,
+	})
+	if IsPreconditionFailed(err) {
+		// Either another worker took the lock, or the SDK retried a write that
+		// had already succeeded. The object says which.
+		current, _, readErr := h.readOwn(ctx)
+		if readErr != nil {
+			return readErr
+		}
+		if current.LockTTLSeconds >= body.LockTTLSeconds {
+			return nil
+		}
+	}
+	return err
+}
+
+// readOwn reads the lock, failing with errLockLost when it is not ours.
+func (h *LockHandle) readOwn(ctx context.Context) (*LockBody, *string, error) {
+	body, etag, err := readLockWithETag(ctx, h.client, h.bucket, h.key)
+	if err != nil {
+		return nil, nil, err
+	}
+	if body == nil {
+		return nil, nil, fmt.Errorf("%w: %s no longer exists", errLockLost, h.key)
+	}
+	if body.WorkerID != h.WorkerID {
+		return nil, nil, fmt.Errorf("%w: %s is held by %s", errLockLost, h.key, body.WorkerID)
+	}
+	return body, etag, nil
+}
+
+// Release stops any renewal and deletes the lock object. Best-effort: a
+// failure is logged and the lock is left to expire after its TTL.
 func (h *LockHandle) Release(ctx context.Context) {
+	if h.stopRenewing != nil {
+		h.stopRenewing()
+		h.stopRenewing = nil
+	}
 	existing, etag, err := readLockWithETag(ctx, h.client, h.bucket, h.key)
 	if err != nil {
 		h.logger.Warn("failed to inspect lock before release; will expire after TTL", Fields{"key": h.key, "workerId": h.WorkerID, "error": err.Error()})
@@ -164,7 +277,10 @@ func tryPutLock(ctx context.Context, opts AcquireOptions, key string) (*LockHand
 		return nil, err
 	}
 	opts.Logger.Info("acquired lock", Fields{"key": key, "workerId": workerID})
-	return &LockHandle{WorkerID: workerID, client: opts.Client, bucket: opts.Bucket, key: key, logger: opts.Logger}, nil
+	return &LockHandle{
+		WorkerID: workerID, client: opts.Client, bucket: opts.Bucket, key: key, logger: opts.Logger,
+		ttl: time.Duration(opts.LockTTLSeconds * float64(time.Second)),
+	}, nil
 }
 
 func readLock(ctx context.Context, client *s3.Client, bucket, key string) (*LockBody, error) {

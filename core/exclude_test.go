@@ -22,7 +22,7 @@ func exclusionFixture(t *testing.T, excludePrefix string) (OrchestratorOptions, 
 	dest.Bucket, dest.Prefix, dest.ExcludePrefix = "dest", "", ""
 	cfg := &Config{
 		Pairs:             []BucketPair{{Name: "a", Source: source, Dest: dest}},
-		MaxRuntimeSeconds: 60, BudgetMultiplier: 0.75, LockTTLMultiplier: 1.5,
+		MaxRuntimeSeconds: 60, BudgetMultiplier: 0.75, EncodeTimeoutSeconds: 60, LockTTLMultiplier: 1.5,
 		ErrorTombstones: true, TombstoneMaxAttempts: 3, Platform: PlatformLocal,
 	}
 	return OrchestratorOptions{Config: cfg, Logger: NewLogger(LevelError)}, fake

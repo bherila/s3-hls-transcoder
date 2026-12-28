@@ -3,6 +3,7 @@ module github.com/bherila/s3-hls-transcoder
 go 1.27.0
 
 require (
+	github.com/aws/aws-lambda-go v1.55.1
 	github.com/aws/aws-sdk-go-v2 v1.51.1
 	github.com/aws/aws-sdk-go-v2/credentials v1.22.2
 	github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.23.41

@@ -98,6 +98,10 @@ func schedulerFixture(t *testing.T) (OrchestratorOptions, *schedulerS3) {
 				w.WriteHeader(http.StatusPreconditionFailed)
 				return
 			}
+			if match := r.Header.Get("If-Match"); match != "" && match != etagFor(f.locks[path]) {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
 			f.locks[path], _ = io.ReadAll(r.Body)
 		case http.MethodGet:
 			body, ok := f.locks[path]
@@ -124,7 +128,7 @@ func schedulerFixture(t *testing.T) (OrchestratorOptions, *schedulerS3) {
 		dest.Prefix = ""
 		pairs = append(pairs, BucketPair{Name: suffix, Source: source, Dest: dest})
 	}
-	return OrchestratorOptions{Config: &Config{Pairs: pairs, MaxRuntimeSeconds: 60, BudgetMultiplier: 0.75, LockTTLMultiplier: 1.5, Platform: PlatformLocal}, Logger: NewLogger(LevelError)}, f
+	return OrchestratorOptions{Config: &Config{Pairs: pairs, MaxRuntimeSeconds: 60, BudgetMultiplier: 0.75, LockTTLMultiplier: 1.5, EncodeTimeoutSeconds: 60, Platform: PlatformLocal}, Logger: NewLogger(LevelError)}, f
 }
 
 func assertSchedulerLocksReleased(t *testing.T, f *schedulerS3) {
@@ -185,22 +189,116 @@ func TestRunnerRotatesAfterCancellationWithoutTombstones(t *testing.T) {
 	}
 }
 
-func TestSchedulerEnforcesSharedDeadline(t *testing.T) {
+// overrunBudget is a source whose work outlasts the run's one-second budget.
+func overrunBudget(t *testing.T, ctx context.Context) {
+	t.Helper()
+	select {
+	case <-time.After(1200 * time.Millisecond):
+	case <-ctx.Done():
+		t.Errorf("the budget interrupted a source in progress: %v", context.Cause(ctx))
+	}
+}
+
+func TestSchedulerFinishesSourceInProgressWhenBudgetEnds(t *testing.T) {
 	opts, f := schedulerFixture(t)
 	opts.Config.MaxRuntimeSeconds, opts.Config.BudgetMultiplier = 1, 1
-	next := 0
-	started := time.Now()
+	next, calls := 0, 0
 	sum := runScheduled(context.Background(), opts, &next, func(ctx context.Context, _ pairArgs, _ SourceObject) (processOutcome, error) {
-		<-ctx.Done()
-		return 0, ctx.Err()
+		calls++
+		overrunBudget(t, ctx)
+		return outcomeTranscoded, nil
 	}, false)
-	if elapsed := time.Since(started); elapsed > 3*time.Second {
-		t.Fatalf("deadline did not stop work: %s", elapsed)
+	if calls != 1 {
+		t.Fatalf("started %d sources, want no new source after the budget", calls)
 	}
-	if next != 1 || sum.Failed != 0 {
+	if next != 1 || sum.Processed != 1 || sum.Failed != 0 {
 		t.Fatalf("next=%d summary=%+v", next, sum)
 	}
 	assertSchedulerLocksReleased(t, f)
+}
+
+func TestSchedulerRenewsLocksWhileASourceOverruns(t *testing.T) {
+	opts, f := schedulerFixture(t)
+	opts.Config.MaxRuntimeSeconds, opts.Config.BudgetMultiplier, opts.Config.LockTTLMultiplier = 1, 1, 1
+	next := 0
+	sum := runScheduled(context.Background(), opts, &next, func(ctx context.Context, a pairArgs, _ SourceObject) (processOutcome, error) {
+		// Outlive the one-second TTL the lock was taken with. A competing
+		// worker must still find it live.
+		select {
+		case <-time.After(1500 * time.Millisecond):
+		case <-ctx.Done():
+			t.Errorf("interrupted: %v", context.Cause(ctx))
+		}
+		other, err := AcquireLock(context.Background(), AcquireOptions{Client: a.destClient, Bucket: a.pair.Dest.Bucket, LockTTLSeconds: 60, Logger: opts.Logger})
+		if err != nil || other != nil {
+			t.Errorf("a second worker took the lock mid-encode: %v, %v", other, err)
+		}
+		return outcomeTranscoded, nil
+	}, false)
+	if sum.Processed != 1 || sum.Failed != 0 {
+		t.Fatalf("summary=%+v", sum)
+	}
+	assertSchedulerLocksReleased(t, f)
+}
+
+func TestSchedulerAbandonsPairWhoseLockWasTaken(t *testing.T) {
+	opts, f := schedulerFixture(t)
+	opts.Config.ErrorTombstones = true
+	opts.Config.MaxRuntimeSeconds, opts.Config.LockTTLMultiplier = 1, 1
+	opts.Config.BudgetMultiplier = 30
+	stolen, _ := json.Marshal(LockBody{WorkerID: "successor", StartedAt: time.Now().UTC().Format(time.RFC3339Nano), LockTTLSeconds: 120})
+	next, healthy := 0, 0
+	sum := runScheduled(context.Background(), opts, &next, func(ctx context.Context, a pairArgs, _ SourceObject) (processOutcome, error) {
+		if a.pair.Name == "b" {
+			healthy++
+			return outcomeCached, nil
+		}
+		f.mu.Lock()
+		f.locks["dest-a/"+GlobalLockKey] = stolen
+		f.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+			t.Error("work continued without the lock")
+		}
+		return 0, ctx.Err()
+	}, false)
+	if healthy != 2 || sum.Failed != 1 {
+		t.Fatalf("healthy=%d summary=%+v", healthy, sum)
+	}
+	f.mu.Lock()
+	if string(f.locks["dest-a/"+GlobalLockKey]) != string(stolen) {
+		t.Error("the successor's lock was changed")
+	}
+	delete(f.locks, "dest-a/"+GlobalLockKey)
+	f.mu.Unlock()
+	assertSchedulerLocksReleased(t, f) // no tombstone either
+}
+
+func TestSchedulerEncodeTimeoutIsAFailedAttempt(t *testing.T) {
+	opts, f := schedulerFixture(t)
+	opts.Config.ErrorTombstones = true
+	opts.Config.EncodeTimeoutSeconds = 0.05
+	next := 0
+	sum := runScheduled(context.Background(), opts, &next, func(ctx context.Context, a pairArgs, s SourceObject) (processOutcome, error) {
+		if a.pair.Name == "a" && s.Key == "videos/first.mp4" {
+			<-ctx.Done()
+			return 0, ctx.Err()
+		}
+		return outcomeCached, nil
+	}, false)
+	if sum.Failed != 1 || sum.Cached != 4 {
+		t.Fatalf("summary=%+v", sum)
+	}
+	var tomb ErrorTombstone
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := json.Unmarshal(f.locks["dest-a/"+TombstoneKey("videos/first.mp4")], &tomb); err != nil {
+		t.Fatal(err)
+	}
+	if tomb.Attempts != 1 || !strings.Contains(tomb.Error, "ENCODE_TIMEOUT_SECONDS") {
+		t.Fatalf("tombstone=%+v", tomb)
+	}
 }
 
 func TestSchedulerSkipsBusyOrFailingTenant(t *testing.T) {
@@ -307,8 +405,8 @@ func TestSchedulerCheckpointProgressSurvivesNewCronRunnerAndWraps(t *testing.T) 
 	next := 1
 	runScheduled(context.Background(), opts, &next, func(ctx context.Context, a pairArgs, source SourceObject) (processOutcome, error) {
 		if a.pair.Name == "a" {
-			<-ctx.Done()
-			return 0, ctx.Err()
+			overrunBudget(t, ctx)
+			return outcomeTranscoded, nil
 		}
 		return outcomeCached, nil
 	}, false)
@@ -327,7 +425,7 @@ func TestSchedulerCheckpointProgressSurvivesNewCronRunnerAndWraps(t *testing.T) 
 	}, false)(context.Background())
 	want := []string{"b:videos/second.mp4", "a:videos/second.mp4", "a:videos/third.mp4"}
 	if !reflect.DeepEqual(order, want) {
-		t.Fatalf("fresh runner did not progress beyond interrupted/cached prefixes: %v", order)
+		t.Fatalf("fresh runner did not progress beyond processed/cached prefixes: %v", order)
 	}
 	// A changed source behind the old cursor must be revisited after EOF wraps.
 	f.etags = map[string]string{"source-a/videos/first.mp4": "changed"}
@@ -340,7 +438,7 @@ func TestSchedulerCheckpointProgressSurvivesNewCronRunnerAndWraps(t *testing.T) 
 		return outcomeCached, nil
 	}, false)(context.Background())
 	if !changed {
-		t.Fatal("full wrap did not retry the interrupted source's updated version")
+		t.Fatal("full wrap did not revisit the source's updated version")
 	}
 	assertSchedulerLocksReleased(t, f)
 }
@@ -352,8 +450,8 @@ func TestSchedulerFreshCronRotatesPastExpensiveFirstTenant(t *testing.T) {
 		if a.pair.Name != "a" {
 			t.Fatal("expected first tenant to consume this run")
 		}
-		<-ctx.Done()
-		return 0, ctx.Err()
+		overrunBudget(t, ctx)
+		return outcomeTranscoded, nil
 	}, false)(context.Background())
 	opts.Config.MaxRuntimeSeconds = 60
 	var order []string
@@ -364,13 +462,13 @@ func TestSchedulerFreshCronRotatesPastExpensiveFirstTenant(t *testing.T) {
 	if len(order) < 2 || order[0] != "b:videos/first.mp4" || order[1] != "a:videos/second.mp4" {
 		t.Fatalf("fresh cron must visit B before A's remaining backlog: %v", order)
 	}
-	var retried bool
+	var revisited bool
 	newRunner(opts, func(_ context.Context, a pairArgs, s SourceObject) (processOutcome, error) {
-		retried = retried || (a.pair.Name == "a" && s.Key == "videos/first.mp4")
+		revisited = revisited || (a.pair.Name == "a" && s.Key == "videos/first.mp4")
 		return outcomeCached, nil
 	}, false)(context.Background())
-	if !retried {
-		t.Fatal("interrupted first source was not retried after wrapping")
+	if !revisited {
+		t.Fatal("first source was not revisited after wrapping")
 	}
 	assertSchedulerLocksReleased(t, f)
 }
