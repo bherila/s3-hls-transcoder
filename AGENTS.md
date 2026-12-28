@@ -35,7 +35,7 @@ There was a TypeScript implementation (Lambda / Cloudflare Containers / local cr
 ## Locking
 
 - Global single-runner lock + per-video lease, both via S3 conditional PUT (`If-None-Match: *`).
-- Three time values: `MAX_RUNTIME_SECONDS` (platform cap), self-imposed budget (`× 0.75`), lock TTL (`× 1.5`).
+- Time values: `MAX_RUNTIME_SECONDS` (planned run length), self-imposed budget (`× 0.75`: no new source starts after it), lock TTL (`× 1.5`, renewed while held), and `ENCODE_TIMEOUT_SECONDS` (limit on one source, which may outlast the budget).
 - `MAX_RUNTIME_SECONDS` defaults to 3600s and is configurable.
 
 ## Dedup

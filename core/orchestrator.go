@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"time"
@@ -65,7 +66,14 @@ type pairArgs struct {
 	excluded map[string]bool
 }
 
-func processSource(ctx context.Context, a pairArgs, source SourceObject) (processOutcome, error) {
+func processSource(ctx context.Context, a pairArgs, source SourceObject) (outcome processOutcome, err error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer func() {
+		if cause := context.Cause(ctx); err != nil && errors.Is(cause, errLockLost) {
+			err = cause // the lease was lost: say so instead of "context canceled"
+		}
+		cancel(nil)
+	}()
 	dest := a.pair.Dest.Bucket
 
 	// 1. Mapping cache check.
@@ -177,6 +185,7 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 		a.logger.Info("per-video lease busy; skipping", Fields{"sourceKey": source.Key, "contentId": contentID})
 		return outcomeLeaseBusy, nil
 	}
+	lease.KeepAlive(cancel)
 	defer releaseAfterRun(lease)
 
 	// 6. Probe.

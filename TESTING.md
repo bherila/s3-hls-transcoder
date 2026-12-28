@@ -26,8 +26,8 @@ Some tests need external binaries and skip when they are missing, unless the mat
 All tests live in `core/` next to the code. No live buckets are used: S3 behaviour runs against a local S3 HTTP fake.
 
 - **Configuration**: parsing, credential cascade, same-bucket / overlapping-prefix rejection (`config_test.go`).
-- **Locks**: conditional-PUT acquisition, stale takeover, release, per-video lease ownership (`lock_test.go`).
-- **Scheduling** (`scheduler_test.go`): round-robin order, independent tenant credentials and bucket routing, shared deadlines, fresh-cron tenant rotation, durable progress beyond cached or interrupted sources, deleted cursor keys, wrap/ETag changes, cancellation retries, lock and scan failure isolation, and stalled coordinator reads or progress writes.
+- **Locks**: conditional-PUT acquisition, stale takeover, renewal and loss, release, per-video lease ownership (`lock_test.go`).
+- **Scheduling** (`scheduler_test.go`): round-robin order, independent tenant credentials and bucket routing, the shared budget, a source that outlasts it, the per-source timeout, a lock lost mid-encode, fresh-cron tenant rotation, durable progress beyond cached or interrupted sources, deleted cursor keys, wrap/ETag changes, cancellation retries, lock and scan failure isolation, and stalled coordinator reads or progress writes.
 - **Scanning, mappings, content IDs, exclusion markers, cleanup/refcounting, reference index**: `scanner_test.go`, `contentid_test.go`, `exclude_test.go`, `cleanup_test.go`, `refs_test.go`.
 - **ffmpeg pipeline**: real one- and multi-rendition transcodes validated against the published tree, ladder selection, fingerprints, scene analysis, frame grabbing (`ffmpeg_test.go`, `ladder_test.go`, `hlstree_test.go`, `fingerprint*_test.go`, `scenes_test.go`, `framegrabber_test.go`).
 - **Images**: PDQ hashing, border detection and the hash of the picture inside a border, and autocrop, including images that carry comments (`image_test.go`, `pdq_test.go`, `imageborder_test.go`, `autocrop*_test.go`).

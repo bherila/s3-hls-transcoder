@@ -56,11 +56,14 @@ type LadderRung struct {
 
 // Config is the fully-resolved runtime configuration.
 type Config struct {
-	Pairs                 []BucketPair
-	Ladder                []LadderRung
-	MaxRuntimeSeconds     float64
-	LockTTLMultiplier     float64
-	BudgetMultiplier      float64
+	Pairs             []BucketPair
+	Ladder            []LadderRung
+	MaxRuntimeSeconds float64
+	LockTTLMultiplier float64
+	BudgetMultiplier  float64
+	// EncodeTimeoutSeconds bounds the work on one source, which may outlast the
+	// run's budget. A source that reaches it has failed.
+	EncodeTimeoutSeconds  float64
 	PerceptualThreshold   float64
 	PerceptualDryRun      bool
 	CleanupDeletedSources bool
@@ -160,6 +163,18 @@ func loadConfig(platform Platform, destinationOnly bool) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	encodeTimeout, err := parseNumber("ENCODE_TIMEOUT_SECONDS", 6*3600)
+	if err != nil {
+		return nil, err
+	}
+	for name, v := range map[string]float64{
+		"MAX_RUNTIME_SECONDS": maxRuntime, "LOCK_TTL_MULTIPLIER": lockTTLMul,
+		"BUDGET_MULTIPLIER": budgetMul, "ENCODE_TIMEOUT_SECONDS": encodeTimeout,
+	} {
+		if v <= 0 {
+			return nil, fmt.Errorf("%s must be greater than 0, got %s", name, formatFloat(v))
+		}
+	}
 	threshold, err := parseNumber("PERCEPTUAL_THRESHOLD", 0.95)
 	if err != nil {
 		return nil, err
@@ -221,6 +236,7 @@ func loadConfig(platform Platform, destinationOnly bool) (*Config, error) {
 		MaxRuntimeSeconds:       maxRuntime,
 		LockTTLMultiplier:       lockTTLMul,
 		BudgetMultiplier:        budgetMul,
+		EncodeTimeoutSeconds:    encodeTimeout,
 		PerceptualThreshold:     threshold,
 		PerceptualDryRun:        os.Getenv("PERCEPTUAL_DRY_RUN") == "true",
 		CleanupDeletedSources:   os.Getenv("CLEANUP_DELETED_SOURCES") == "true",

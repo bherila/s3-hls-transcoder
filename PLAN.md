@@ -199,9 +199,9 @@ Three time values, distinct on purpose:
 
 | Value                 | Default              | Purpose                                                                          |
 | --------------------- | -------------------- | -------------------------------------------------------------------------------- |
-| `MAX_RUNTIME_SECONDS` | 3600                 | Hard ceiling on this invocation. Default 3600.                    |
+| `MAX_RUNTIME_SECONDS` | 3600                 | Planned length of a run. Default 3600.                                           |
 | Self-imposed budget   | `MAX_RUNTIME × 0.75` | Checked before each video. If exceeded, finish in-flight, release lock, exit.    |
-| Lock TTL              | `MAX_RUNTIME × 1.5`  | Stale-lock cutoff for crash recovery. Future runs respect lock until TTL passes. |
+| Lock TTL              | `MAX_RUNTIME × 1.5`  | Stale-lock cutoff for crash recovery, renewed while the lock is held. |
 
 **Startup flow**:
 
@@ -213,7 +213,9 @@ Three time values, distinct on purpose:
 **Shutdown flow**:
 
 - Graceful (budget elapsed): DELETE lock, exit.
-- Crash: lock left to expire after TTL.
+- Crash: lock left to expire one TTL after its last renewal.
+
+**Renewal**: a held lock is rewritten four times per TTL (`If-Match`), extending `lockTtlSeconds` from the unchanged `startedAt`. A worker that finds its lock taken, or cannot renew it in time, stops its work.
 
 ### Per-video lease
 
@@ -224,6 +226,8 @@ Redundant under the v1 single-runner global lock, but kept because it lets us sa
 ## Runtime limit
 
 `MAX_RUNTIME_SECONDS` defaults to 3600 and is configurable: budget = 0.75 × max, lock TTL = 1.5 × max. Under a supervisor that restarts the daemon, the runtime cap only bounds a single pass.
+
+The budget stops new work; it does not interrupt an encode. A video that takes longer than the budget would otherwise be encoded from the start by every run and never finish. `ENCODE_TIMEOUT_SECONDS` (default six hours) bounds one source instead, and a source that reaches it is a failed attempt, so `TOMBSTONE_MAX_ATTEMPTS` ends the retries.
 
 ## Configuration (env vars)
 
@@ -299,6 +303,7 @@ Each pair JSON object:
 | `SCENE_BACKFILL`              |    no    | `false`              | Go worker: also analyse previously encoded content, after each sweep          |
 | `SCENE_BACKFILL_MAX_PER_RUN`  |    no    | `5`                  | Most contents backfilled per run                                              |
 | `MAX_RUNTIME_SECONDS`         |    no    | platform default     | Self-imposed runtime budget ceiling                                           |
+| `ENCODE_TIMEOUT_SECONDS`      |    no    | `21600`              | Longest one source may take; it may outlast the budget (SPEC §4.1)            |
 | `LOCK_TTL_MULTIPLIER`         |    no    | `1.5`                | Lock TTL = `MAX_RUNTIME × this`                                               |
 | `BUDGET_MULTIPLIER`           |    no    | `0.75`               | Budget = `MAX_RUNTIME × this`                                                 |
 | `PERCEPTUAL_THRESHOLD`        |    no    | `0.95`               | Similarity score required to log an advisory perceptual match                 |

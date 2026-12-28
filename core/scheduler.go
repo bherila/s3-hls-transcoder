@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"sync"
@@ -17,6 +18,10 @@ type scheduledPair struct {
 	lock                         *LockHandle
 	done                         bool
 	lastAttempted, lastCompleted string
+	// work ends when the run is interrupted or this pair's lock is lost;
+	// scan also ends with the run's budget.
+	work, scan context.Context
+	cancel     func()
 }
 
 // NewTranscoderRunner retains the next tenant between sweeps. Calls on one
@@ -43,6 +48,11 @@ func newRunner(opts OrchestratorOptions, process sourceProcessor, images bool) R
 // runScheduled pulls one source per tenant per round. Iterators retain only a
 // listing page, not the entire bucket. Locks remain held while a pair's scan is
 // suspended, preserving the existing bucket-global index/cleanup invariants.
+//
+// The budget decides when to stop starting work. A source already being
+// processed is finished: the locks are renewed while they are held, so an
+// encode longer than the budget completes instead of being restarted by every
+// later run. EncodeTimeoutSeconds bounds it.
 func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *int, process sourceProcessor, images bool) (sum RunSummary) {
 	cfg, logger := opts.Config, opts.Logger
 	startedAt := time.Now()
@@ -133,12 +143,17 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 					continue
 				}
 				p.lock = lock
+				work, lost := context.WithCancelCause(parent)
+				scanCtx, cancelScan := context.WithDeadline(work, endsAt)
+				p.work, p.scan = work, scanCtx
+				p.cancel = func() { cancelScan(); lost(nil) }
+				lock.KeepAlive(lost)
 				sum.PairsProcessed++
 				// Use the same destination lock as hlskeys. Retain the unwrap
 				// set through the final sweep when disabling encryption.
 				if !images && len(pair.hls.keys) > 0 {
 					maintenance := keyTool{client: p.args.destClient, bucket: pair.Dest.Bucket}
-					if err := maintenance.recoverPending(ctx); err != nil {
+					if err := maintenance.recoverPending(p.scan); err != nil {
 						if ctx.Err() == nil {
 							sum.Failed++
 							p.args.logger.Error("HLS publish recovery failed", Fields{"error": err.Error()})
@@ -148,14 +163,14 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 						remaining--
 						continue
 					}
-					if err := maintenance.reap(ctx); err != nil && ctx.Err() == nil {
+					if err := maintenance.reap(p.scan); err != nil && ctx.Err() == nil {
 						sum.Failed++
 						p.args.logger.Error("HLS retirement failed", Fields{"error": err.Error()})
 					}
 				}
 
 				p.args.logger.Info("starting pair", Fields{"sourceBucket": pair.Source.Bucket, "destBucket": pair.Dest.Bucket})
-				resume, err := readSourceCheckpoint(ctx, p.args, images)
+				resume, err := readSourceCheckpoint(p.scan, p.args, images)
 				if err != nil {
 					if ctx.Err() == nil {
 						sum.Failed++
@@ -171,7 +186,7 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 				// cleaned up: guessing "nothing excluded" would re-encode a
 				// withdrawn source, or count it as live and keep its output.
 				if pair.Source.ExcludePrefix != "" {
-					excluded, err := ListExcludedSources(ctx, p.args.sourceClient, pair.Source.Bucket, pair.Source.ExcludePrefix)
+					excluded, err := ListExcludedSources(p.scan, p.args.sourceClient, pair.Source.Bucket, pair.Source.ExcludePrefix)
 					if err != nil {
 						if ctx.Err() == nil {
 							sum.Failed++
@@ -189,7 +204,7 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 				if images {
 					scan.Filter = IsImageKey
 				}
-				p.next, p.stop = iter.Pull2(ScanSource(ctx, p.args.sourceClient, pair.Source.Bucket, scan))
+				p.next, p.stop = iter.Pull2(ScanSource(p.scan, p.args.sourceClient, pair.Source.Bucket, scan))
 			}
 			source, err, ok := p.next()
 			if ctx.Err() != nil {
@@ -202,7 +217,7 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 				} else {
 					// EOF wraps the next sweep, including keys changed or added
 					// behind the cursor. Cleanup still scans the entire source.
-					if err := clearSourceCheckpoint(ctx, p.args, images); err != nil && ctx.Err() == nil {
+					if err := clearSourceCheckpoint(p.scan, p.args, images); err != nil && ctx.Err() == nil {
 						sum.Failed++
 						p.args.logger.Error("failed to reset source progress", Fields{"error": err.Error()})
 					}
@@ -216,9 +231,9 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 					}
 					var cleanupErr error
 					if images {
-						_, cleanupErr = RunImageCleanupPass(ctx, cleanup)
+						_, cleanupErr = RunImageCleanupPass(p.scan, cleanup)
 					} else {
-						_, cleanupErr = RunCleanupPass(ctx, cleanup)
+						_, cleanupErr = RunCleanupPass(p.scan, cleanup)
 					}
 					if cleanupErr != nil && ctx.Err() == nil {
 						sum.Failed++
@@ -239,16 +254,31 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 				continue
 			}
 			p.lastAttempted = source.Key
-			outcome, err := process(ctx, p.args, source)
-			if ctx.Err() != nil {
+			outcome, err := processWithTimeout(p.work, cfg, p.args, source, process)
+			if parent.Err() != nil {
 				break
 			} // interruption is not a bad source
+			if errors.Is(err, errLockLost) {
+				// Another worker owns this pair or this content now. The
+				// source is retried after the scan wraps, with no tombstone.
+				sum.Failed++
+				p.args.logger.Error("lock lost while processing; source abandoned", Fields{"sourceKey": source.Key, "error": err.Error()})
+				if p.work.Err() != nil {
+					stopScheduledPair(p)
+					p.done = true
+					remaining--
+				}
+				continue
+			}
 			p.lastCompleted = source.Key
+			if ctx.Err() != nil && err == nil {
+				p.args.logger.Info("source finished after the run's budget", Fields{"sourceKey": source.Key, "budgetSeconds": budget})
+			}
 			if err != nil {
 				sum.Failed++
 				p.args.logger.Error("source processing failed", Fields{"sourceKey": source.Key, "error": err.Error()})
 				if cfg.ErrorTombstones {
-					writeFailureTombstone(ctx, p.args, source, err)
+					writeFailureTombstone(p.work, p.args, source, err)
 				}
 				continue
 			}
@@ -278,6 +308,23 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 		sum.TrickplayBackfilled = previews.run(ctx, pairs)
 	}
 	return sum
+}
+
+// processWithTimeout runs process with the per-source time limit. Reaching the
+// limit is a failure of the source: unlike an interruption it counts toward its
+// tombstone, so a video this host cannot encode in time is not retried forever.
+func processWithTimeout(ctx context.Context, cfg *Config, a pairArgs, source SourceObject, process sourceProcessor) (processOutcome, error) {
+	limit := time.Duration(cfg.EncodeTimeoutSeconds * float64(time.Second))
+	sctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	outcome, err := process(sctx, a, source)
+	if cause := context.Cause(ctx); err != nil && errors.Is(cause, errLockLost) {
+		return 0, cause
+	}
+	if err != nil && ctx.Err() == nil && errors.Is(sctx.Err(), context.DeadlineExceeded) {
+		err = fmt.Errorf("not finished within ENCODE_TIMEOUT_SECONDS (%s): %w", formatFloat(cfg.EncodeTimeoutSeconds), err)
+	}
+	return outcome, err
 }
 
 // Reserve half the finalization budget for independent release attempts. A
@@ -334,6 +381,9 @@ func closeScheduledPairContext(p *scheduledPair, ctx context.Context) {
 	if p.lock != nil {
 		p.lock.Release(ctx)
 		p.lock = nil
+	}
+	if p.cancel != nil {
+		p.cancel()
 	}
 }
 

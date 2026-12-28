@@ -141,7 +141,7 @@ Strict sequence. Steps numbered for cross-reference; side effects called out exp
 
 ### 4.1 Budget exit
 
-The budget is shared across all pairs. The Go worker additionally applies a context deadline to in-flight S3 work and subprocesses, releases locks and persists progress with a separate ten-second bounded context, and does not tombstone interrupted sources. Durable tenant rotation starts the next daemon sweep or fresh cron process with the pair following the last turn. Per-destination source checkpoints resume using ordered `ListObjectsV2`/`StartAfter`: budget interruption advances past the attempted source until EOF wraps, while parent cancellation retries the interrupted source. Cleanup always performs its own full-prefix scan. See [multi-tenant operation](./docs/MULTI_TENANT.md) for cursor identity, storage and compatibility.
+The budget is shared across all pairs. It decides when a run stops starting work: no source, listing, cleanup or backfill begins after it, and listings, cleanups and backfills in progress are cancelled. A source already being processed is finished, however long it takes, up to `ENCODE_TIMEOUT_SECONDS`; its locks are renewed meanwhile (§7). Reaching that limit counts as a failed attempt at the source (§4.2). A signal (SIGTERM) or a lost lock interrupts the source instead, without a tombstone. Locks are released and progress is persisted with a separate ten-second bounded context. Durable tenant rotation starts the next daemon sweep or fresh cron process with the pair following the last turn. Per-destination source checkpoints resume using ordered `ListObjectsV2`/`StartAfter`: a run ended by its budget resumes after the last source it attempted, while a run ended by a signal retries the interrupted source. Cleanup always performs its own full-prefix scan. See [multi-tenant operation](./docs/MULTI_TENANT.md) for cursor identity, storage and compatibility.
 
 ### 4.2 Failure handling
 
@@ -302,21 +302,24 @@ the usual last-reference cleanup of the content prefix.
 - **At most one runner per (endpoint, dest bucket) pair** is permitted at a time, enforced by the global lock at `.transcoder.lock`.
 - **Per-video leases** at `by-id/<contentId>/.processing` are redundant under the v1 single-runner global lock but are written and respected anyway. This keeps the data layout forward-compatible with a future `MAX_CONCURRENCY > 1`. The lease body's `purpose` is `transcode` (new encodes and re-encodes) or `scene-analysis` / `trickplay` (backfills); the frame worker reads it but never takes the lease (§6b).
 - **Cron tick collisions are safe.** A late tick that overlaps an in-progress run sees the global lock and exits cleanly without writing anything.
-- **Crash recovery** is bounded by `lockTtlSeconds` (default `MAX_RUNTIME × 1.5`). After that window, the next tick reclaims the stale lock.
+- **Locks are renewed while they are held.** The transcoder and the image worker rewrite the global lock, and the transcoder its per-video lease, four times per lock TTL with `If-Match`. `startedAt` does not change; `lockTtlSeconds` grows so that the lock ends one TTL after the renewal. An encode can therefore outlast the TTL without another worker taking its lock.
+- **A lost lock stops the work.** If another worker holds the lock, or it could not be renewed until a quarter of the TTL was left, the source in progress is cancelled and nothing more is written. It counts as `failed`, gets no tombstone, and is retried on a later run. Losing a pair's global lock ends that pair for the run; other pairs continue.
+- **Crash recovery** is bounded by the lock TTL (default `MAX_RUNTIME × 1.5`), measured from the last renewal. After that window, the next tick reclaims the stale lock.
 
 ---
 
 ## 8. Time budgets
 
-Three values, all derived from `MAX_RUNTIME_SECONDS`:
+Four values:
 
 | Value                 | Formula                             | Default | Purpose                                               |
 | --------------------- | ----------------------------------- | ----------------------------- | ----------------------------------------------------- |
-| `MAX_RUNTIME_SECONDS` | fixed default                       | 3600                          | Hard ceiling on a single invocation.                  |
-| Self-imposed budget   | `MAX_RUNTIME × BUDGET_MULTIPLIER`   | 2700 (×0.75)                  | Soft cutoff that ends the per-video loop cleanly.     |
+| `MAX_RUNTIME_SECONDS` | fixed default                       | 3600                          | Planned length of a run; the next two derive from it. |
+| Self-imposed budget   | `MAX_RUNTIME × BUDGET_MULTIPLIER`   | 2700 (×0.75)                  | No new source is started after it.                    |
 | Lock TTL              | `MAX_RUNTIME × LOCK_TTL_MULTIPLIER` | 5400 (×1.5)                   | Stale-lock cutoff for crash recovery by the next run. |
+| `ENCODE_TIMEOUT_SECONDS` | fixed default                    | 21600                         | Limit on the work on one source.                      |
 
-Budget < runtime < lock-TTL is invariant. Setting multipliers that violate this ordering will cause the lock to be re-claimed before a healthy worker has finished.
+All must be greater than 0. A run can last up to budget + `ENCODE_TIMEOUT_SECONDS`. Where the platform stops a run after a fixed time, set both so that their sum fits.
 
 ---
 
