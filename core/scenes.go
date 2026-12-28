@@ -87,9 +87,11 @@ type SceneAnalysis struct {
 
 // SceneOptions configures AnalyzeScenes.
 type SceneOptions struct {
-	Input              string
-	ContentID          string
-	DurationSeconds    float64
+	Input           string
+	ContentID       string
+	DurationSeconds float64
+	// MaxDurationSeconds stops reading the source there (0 is unlimited).
+	MaxDurationSeconds int
 	Threshold          float64
 	ThumbnailThreshold float64
 	// PlaybackLeadSeconds shifts source times onto the playback timeline
@@ -120,8 +122,8 @@ func AnalyzeScenes(ctx context.Context, opts SceneOptions) (*SceneAnalysis, erro
 		"metadata=mode=select:key=lavfi.scd.time",
 		"metadata=mode=print:file=-",
 	}, ",")
-	args := []string{"-hide_banner", "-nostats", "-i", opts.Input,
-		"-map", "0:v:0", "-an", "-sn", "-dn", "-vf", vf, "-f", "null", "-"}
+	args := append([]string{"-hide_banner", "-nostats"}, sourceInput(opts.Input, opts.MaxDurationSeconds)...)
+	args = append(args, "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", vf, "-f", "null", "-")
 	var printed bytes.Buffer
 	stderr, err := runAnalysis(ctx, findFfmpeg(), args, &printed, maxAnalysisMetadata)
 	if err != nil {
@@ -414,8 +416,9 @@ var errNoFrame = errors.New("no frame at this point")
 func extractFrameJPEG(ctx context.Context, input string, us int64, out string, shortEdge int, quality int, crop *CropBox, toneMap string) error {
 	ms := us / 1000
 	args := []string{"-hide_banner", "-loglevel", "error", "-y",
-		"-ss", strconv.FormatFloat(float64(us)/1e6, 'f', 6, 64), "-i", input,
-		"-map", "0:v:0", "-frames:v", "1", "-an", "-sn", "-dn"}
+		"-ss", strconv.FormatFloat(float64(us)/1e6, 'f', 6, 64)}
+	args = append(args, sourceInput(input, 0)...)
+	args = append(args, "-map", "0:v:0", "-frames:v", "1", "-an", "-sn", "-dn")
 	var filters []string
 	if crop != nil {
 		filters = append(filters, crop.Filter())

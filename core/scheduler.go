@@ -239,10 +239,21 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 				continue
 			}
 			p.lastAttempted = source.Key
+			started := time.Now()
 			outcome, err := process(ctx, p.args, source)
 			if ctx.Err() != nil {
+				// Interruption is not a bad source, unless the source had the
+				// run to itself and used all of it: the next run would end the
+				// same way. outcomeCached means that its output already plays.
+				if err != nil && outcome != outcomeCached && parent.Err() == nil && hadFullBudget(started, endsAt, budget) {
+					p.args.logger.Error("source used up the whole run budget", Fields{"sourceKey": source.Key, "budgetSeconds": budget})
+					if cfg.ErrorTombstones {
+						sum.Failed++
+						recordExhaustedBudget(ctx, p.args, source, budget)
+					}
+				}
 				break
-			} // interruption is not a bad source
+			}
 			p.lastCompleted = source.Key
 			if err != nil {
 				sum.Failed++
@@ -278,6 +289,24 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 		sum.TrickplayBackfilled = previews.run(ctx, pairs)
 	}
 	return sum
+}
+
+// budgetAttemptFraction is how much of a run's budget must have been left when
+// a source started for running out to count against that source.
+const budgetAttemptFraction = 0.9
+
+// hadFullBudget reports whether a source started with (nearly) the whole run
+// ahead of it, so that not finishing says something about the source.
+func hadFullBudget(started, endsAt time.Time, budgetSeconds float64) bool {
+	return endsAt.Sub(started).Seconds() >= budgetAttemptFraction*budgetSeconds
+}
+
+// recordExhaustedBudget counts a run's whole budget as one failed attempt. The
+// run's own context has ended, so the write gets a short one of its own.
+func recordExhaustedBudget(ended context.Context, a pairArgs, source SourceObject, budgetSeconds float64) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ended), 5*time.Second)
+	defer cancel()
+	writeFailureTombstone(ctx, a, source, fmt.Errorf("not finished within the run budget of %.0f seconds (MAX_RUNTIME_SECONDS × BUDGET_MULTIPLIER)", budgetSeconds))
 }
 
 // Reserve half the finalization budget for independent release attempts. A

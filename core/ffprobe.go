@@ -26,12 +26,21 @@ type ProbeResult struct {
 	FrameHeight int
 	// Anamorphic is true when the stream's pixels aren't square (SAR ≠ 1:1);
 	// Width already includes the SAR.
-	Anamorphic      bool
+	Anamorphic bool
+	// DurationSeconds is the container's stated length, 0 when it states none
+	// that can be used (see usableDuration).
 	DurationSeconds float64
-	BitrateKbps     *int
-	VideoCodec      string
-	AudioCodec      string
-	HasAudio        bool
+	// Container is ffprobe's demuxer name ("mov,mp4,m4a,3gp,3g2,mj2").
+	Container string
+	// LongestSeconds is the longer of DurationSeconds and what the video's own
+	// timestamps span, and MaxFrameRate the highest rate to encode at. Set by
+	// probeLimitedSource only.
+	LongestSeconds float64
+	MaxFrameRate   float64
+	BitrateKbps    *int
+	VideoCodec     string
+	AudioCodec     string
+	HasAudio       bool
 	// FrameRate is the video stream's frame rate as "num/den", or "" if unknown.
 	FrameRate string
 	// ColorTransfer, ColorPrimaries and ColorSpace are ffprobe's colour tags
@@ -73,15 +82,19 @@ type ffprobeStream struct {
 type ffprobeOutput struct {
 	Streams []ffprobeStream `json:"streams"`
 	Format  struct {
-		Duration string `json:"duration"`
-		BitRate  string `json:"bit_rate"`
+		FormatName string `json:"format_name"`
+		Duration   string `json:"duration"`
+		BitRate    string `json:"bit_rate"`
 	} `json:"format"`
 }
 
-// ProbeSource extracts resolution, duration, audio presence, and bitrate.
+// ProbeSource extracts resolution, duration, audio presence, and bitrate of a
+// local file. A source that will be encoded or analysed goes through
+// probeLimitedSource instead.
 func ProbeSource(ctx context.Context, input string) (*ProbeResult, error) {
-	cmd := exec.CommandContext(ctx, findFfprobe(),
-		"-v", "error", "-print_format", "json", "-show_streams", "-show_format", input)
+	args := append([]string{"-v", "error", "-print_format", "json", "-show_streams", "-show_format"},
+		restrictedInput("file", sourceDemuxers, input)...)
+	cmd := exec.CommandContext(ctx, findFfprobe(), args...)
 	var out, errb bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errb
@@ -154,16 +167,14 @@ func parseProbeOutput(raw []byte, input string) (*ProbeResult, error) {
 		HasAudio:    audio != nil,
 		FrameRate:   streamFrameRate(video),
 
+		DurationSeconds: usableDuration(data.Format.Duration),
+		Container:       data.Format.FormatName,
+
 		ColorTransfer:      colorTag(video.ColorTransfer),
 		ColorPrimaries:     colorTag(video.ColorPrimaries),
 		ColorSpace:         colorTag(video.ColorSpace),
 		DolbyVisionProfile: dolbyVisionProfile(video),
 		PixFmt:             video.PixFmt,
-	}
-	if data.Format.Duration != "" {
-		if d, err := strconv.ParseFloat(data.Format.Duration, 64); err == nil {
-			res.DurationSeconds = d
-		}
 	}
 	if data.Format.BitRate != "" {
 		if br, err := strconv.ParseFloat(data.Format.BitRate, 64); err == nil {

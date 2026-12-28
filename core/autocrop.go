@@ -133,17 +133,17 @@ type cropSample struct{ x1, y1, x2, y2 int }
 func (s cropSample) empty() bool { return s.x2 < s.x1 || s.y2 < s.y1 }
 
 // DetectAutoCrop measures input's black bars. frameW/frameH are the decoded,
-// upright frame size (ProbeResult.FrameWidth/FrameHeight). input may be a
-// local path or a URL ffmpeg can read. Metadata is piped from ffmpeg.
-func DetectAutoCrop(ctx context.Context, input string, frameW, frameH int, _ string) (*AutoCropResult, error) {
-	samples, err := runCropdetect(ctx, input, true)
+// upright frame size (ProbeResult.FrameWidth/FrameHeight). input is a local
+// file, read up to maxSeconds (0 is unlimited). Metadata is piped from ffmpeg.
+func DetectAutoCrop(ctx context.Context, input string, frameW, frameH, maxSeconds int) (*AutoCropResult, error) {
+	samples, err := runCropdetect(ctx, input, true, maxSeconds)
 	if err != nil {
 		return nil, err
 	}
 	if len(samples) < cropMinSamples {
 		// Few keyframes (a short clip, or a sparse GOP): look at decoded
 		// frames instead. Only short or unusual videos get here.
-		if samples, err = runCropdetect(ctx, input, false); err != nil {
+		if samples, err = runCropdetect(ctx, input, false, maxSeconds); err != nil {
 			return nil, err
 		}
 	}
@@ -155,7 +155,7 @@ func DetectAutoCrop(ctx context.Context, input string, frameW, frameH int, _ str
 	}, nil
 }
 
-func runCropdetect(ctx context.Context, input string, keyframesOnly bool) ([]cropSample, error) {
+func runCropdetect(ctx context.Context, input string, keyframesOnly bool, maxSeconds int) ([]cropSample, error) {
 	// reset=1: every frame is measured on its own (the union is taken here,
 	// where empty frames can be told apart); skip=0: keep the first frames.
 	filters := []string{
@@ -168,7 +168,8 @@ func runCropdetect(ctx context.Context, input string, keyframesOnly bool) ([]cro
 	} else {
 		filters = append([]string{fmt.Sprintf("fps=%d", cropFallbackFPS)}, filters...)
 	}
-	args = append(args, "-i", input, "-map", "0:v:0", "-an", "-sn", "-dn",
+	args = append(args, sourceInput(input, maxSeconds)...)
+	args = append(args, "-map", "0:v:0", "-an", "-sn", "-dn",
 		"-vf", strings.Join(filters, ","), "-f", "null", "-")
 	var printed bytes.Buffer
 	if _, err := runAnalysis(ctx, findFfmpeg(), args, &printed, maxAnalysisMetadata); err != nil {

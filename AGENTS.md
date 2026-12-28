@@ -38,6 +38,10 @@ There was a TypeScript implementation (Lambda / Cloudflare Containers / local cr
 - Three time values: `MAX_RUNTIME_SECONDS` (platform cap), self-imposed budget (`× 0.75`), lock TTL (`× 1.5`).
 - `MAX_RUNTIME_SECONDS` defaults to 3600s and is configurable.
 
+## Source files
+
+Uploads are untrusted. ffmpeg and ffprobe read them only from a local copy, through `sourceInput` / `restrictedInput` (`core/sourcelimits.go`), and a new step that decodes a source goes through `probeLimitedSource` first. See SPEC §4.3.
+
 ## Dedup
 
 Two layers in v1: (1) byte-hash of source bytes (SHA-256), (2) MPEG-7 video signature (via `ffmpeg -vf signature`) for advisory perceptual matching. Audio fingerprinting was rejected because many sources are silent. Perceptual matches are logged for review/tuning but are not used to reuse, repoint, or delete content unless a future ownership-aware design can prove the source is authorized to affect the matched content.

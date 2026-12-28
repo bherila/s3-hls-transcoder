@@ -213,9 +213,12 @@ func processImage(ctx context.Context, a pairArgs, source SourceObject) (process
 	a.logger.Info("downloading image", Fields{"sourceKey": source.Key, "sizeBytes": source.Size})
 	dl, err := DownloadAndHash(ctx, a.sourceClient, a.pair.Source.Bucket, source.Key, localSource)
 	if err != nil {
-		if measureOnly && ctx.Err() == nil {
+		if measureOnly {
 			// The image is already hashed: a failed border check must not
 			// count against it. A later sweep tries again.
+			if ctx.Err() != nil {
+				return outcomeCached, err
+			}
 			a.logger.Warn("image border check skipped; download failed", Fields{"sourceKey": source.Key, "error": err.Error()})
 			return outcomeCached, nil
 		}
@@ -236,13 +239,13 @@ func processImage(ctx context.Context, a pairArgs, source SourceObject) (process
 			border := *existing.Border
 			m.Border = &border
 		} else if m.Border, err = measureImageBorder(ctx, a, localSource, tempDir, source.Key); err != nil {
-			return 0, err
+			return outcomeCached, err
 		}
 		if err := hashBorderPicture(ctx, a, localSource, tempDir, source.Key, m.Border); err != nil {
-			return 0, err
+			return outcomeCached, err
 		}
 		if err := WriteImageMapping(ctx, a.destClient, dest, m); err != nil {
-			return 0, err
+			return outcomeCached, err
 		}
 		return outcomeTranscoded, nil
 	}

@@ -67,7 +67,10 @@ type Config struct {
 	CleanupDryRun         bool
 	ErrorTombstones       bool
 	TombstoneMaxAttempts  int
-	MaxConcurrency        int // reserved: Go source jobs remain globally serial
+	// MaxSourceDurationSeconds is the longest source encoded or analysed; 0
+	// removes the limit. A longer one fails before any expensive work.
+	MaxSourceDurationSeconds int
+	MaxConcurrency           int // reserved: Go source jobs remain globally serial
 	// ReencodeBelowVersion, when set, re-checks outputs whose mapping was
 	// written by an older encoder and re-encodes those the old encoder laid
 	// out wrongly (see legacyOutputNeedsReencode). Empty disables it.
@@ -173,6 +176,11 @@ func loadConfig(platform Platform, destinationOnly bool) (*Config, error) {
 		return nil, err
 	}
 
+	maxSourceDuration, err := parseNumber("MAX_SOURCE_DURATION_SECONDS", 6*3600)
+	if err != nil || !(maxSourceDuration >= 0 && maxSourceDuration <= math.MaxInt32 && maxSourceDuration == math.Trunc(maxSourceDuration)) {
+		return nil, fmt.Errorf("MAX_SOURCE_DURATION_SECONDS must be a whole number of seconds, or 0 for no limit")
+	}
+
 	sceneThreshold, err := parseNumber("SCENE_THRESHOLD", 8)
 	if err != nil {
 		return nil, err
@@ -245,6 +253,8 @@ func loadConfig(platform Platform, destinationOnly bool) (*Config, error) {
 		TrickplayIntervalSeconds:   int(trickplayInterval),
 		TrickplayBackfill:          os.Getenv("TRICKPLAY_BACKFILL") == "true",
 		TrickplayBackfillMaxPerRun: int(trickplayMax),
+
+		MaxSourceDurationSeconds: int(maxSourceDuration),
 	}, nil
 }
 

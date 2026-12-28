@@ -27,9 +27,10 @@ All tests live in `core/` next to the code. No live buckets are used: S3 behavio
 
 - **Configuration**: parsing, credential cascade, same-bucket / overlapping-prefix rejection (`config_test.go`).
 - **Locks**: conditional-PUT acquisition, stale takeover, release, per-video lease ownership (`lock_test.go`).
-- **Scheduling** (`scheduler_test.go`): round-robin order, independent tenant credentials and bucket routing, shared deadlines, fresh-cron tenant rotation, durable progress beyond cached or interrupted sources, deleted cursor keys, wrap/ETag changes, cancellation retries, lock and scan failure isolation, and stalled coordinator reads or progress writes.
+- **Scheduling** (`scheduler_test.go`): round-robin order, independent tenant credentials and bucket routing, shared deadlines, fresh-cron tenant rotation, durable progress beyond cached or interrupted sources, deleted cursor keys, wrap/ETag changes, cancellation retries, a used-up budget counted as an attempt (`sourcelimits_test.go`), lock and scan failure isolation, and stalled coordinator reads or progress writes.
 - **Scanning, mappings, content IDs, exclusion markers, cleanup/refcounting, reference index**: `scanner_test.go`, `contentid_test.go`, `exclude_test.go`, `cleanup_test.go`, `refs_test.go`.
 - **ffmpeg pipeline**: real one- and multi-rendition transcodes validated against the published tree, ladder selection, fingerprints, scene analysis, frame grabbing (`ffmpeg_test.go`, `ladder_test.go`, `hlstree_test.go`, `fingerprint*_test.go`, `scenes_test.go`, `framegrabber_test.go`).
+- **Source limits** (`sourcelimits_test.go`): length checks on stated, missing and understated durations, the encode's own stop, the output frame rate bound, unchanged frame timing for ordinary clips, refused manifests, and backfill checks on a local copy. All clips are generated; none are committed.
 - **Images**: PDQ hashing, border detection and the hash of the picture inside a border, and autocrop, including images that carry comments (`image_test.go`, `pdq_test.go`, `imageborder_test.go`, `autocrop*_test.go`).
 - **Trigger loop**: one-shot, poll, and wake modes (`serve_test.go`).
 

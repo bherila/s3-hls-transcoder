@@ -283,7 +283,7 @@ func TestDetectAutoCropWithFfmpeg(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			res, err := DetectAutoCrop(context.Background(), c.input, probe.FrameWidth, probe.FrameHeight, t.TempDir())
+			res, err := DetectAutoCrop(context.Background(), c.input, probe.FrameWidth, probe.FrameHeight, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -307,7 +307,7 @@ func TestTranscodeToHLSWithCrop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := DetectAutoCrop(context.Background(), src, probe.FrameWidth, probe.FrameHeight, dir)
+	res, err := DetectAutoCrop(context.Background(), src, probe.FrameWidth, probe.FrameHeight, 0)
 	if err != nil || res.Crop == nil {
 		t.Fatalf("detect: %+v, %v", res, err)
 	}
@@ -344,7 +344,7 @@ func TestTranscodeToHLSWithCrop(t *testing.T) {
 	if err := os.WriteFile(joined, buf, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	again, err := DetectAutoCrop(context.Background(), joined, 640, 272, dir)
+	again, err := DetectAutoCrop(context.Background(), joined, 640, 272, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
