@@ -177,7 +177,8 @@ which play HLS natively.
 internal layout that leaves room for future identifier schemes; `hlsRoot` is the
 part that is promised. Everything else under the destination bucket —
 `fingerprints/`, `refs/`, `.transcoder.lock`, `.processing` — is transcoder
-bookkeeping, not API.
+bookkeeping, not API, apart from the `errors/` and `status/` files described
+below.
 
 Two things to know about the output tree:
 
@@ -342,6 +343,45 @@ video that cannot be encoded within `ENCODE_TIMEOUT_SECONDS` (default six hours 
 work) is given up after the same number of attempts. After raising either limit, an operator deletes
 `errors/<source-key>.json` to have the file tried again.
 
+An app can offer the same: delete the record and wake the worker, or wait for its
+next pass. This needs delete permission on `errors/` only.
+
+### Is the worker running?
+
+The worker writes one small file about itself, for an admin view:
+
+```
+GET <destination>/status/transcoder.json     (status/imagehasher.json for the image worker)
+```
+
+```json
+{
+  "version": 1,
+  "state": "running",
+  "encoderVersion": "0.3.0",
+  "updatedAt": "2026-06-01T10:41:02.123Z",
+  "passStartedAt": "2026-06-01T10:38:40.004Z",
+  "sweepSeconds": 900,
+  "current": {
+    "sourceKey": "uploads/2026/wedding.mp4",
+    "startedAt": "2026-06-01T10:38:52.310Z"
+  }
+}
+```
+
+- `state` is `running` during a pass and `idle` after it. While it is `running`,
+  `updatedAt` moves at least once a minute; if it stops, the worker was killed.
+- `sweepSeconds` is the longest wait between two passes of a long-running
+  worker. An `idle` file older than that, with a few minutes to spare, means the
+  worker is not running. The field is absent under cron: compare with your own
+  schedule instead.
+- `current` is the source being encoded on this host, or absent. It never names a
+  source encoding in the cloud, and with several bucket pairs it never names
+  another pair's source.
+
+The file is a hint and never holds up a pass: decide **ready** and **failed** from
+the table above, not from it.
+
 ### How long "processing" lasts
 
 That is a deployment property, not a contract. A cron-driven deployment
@@ -480,7 +520,8 @@ The two prefixes want opposite policies:
 | `mappings/`                            | Short, or revalidated. A mapping is rewritten when a source is replaced or re-transcoded.                                                                                    |
 
 Don't serve anything else. `cloud-jobs/` ([cloud encoding](./CLOUD_ENCODING.md))
-names source keys, and the lock and failure records are the transcoder's own.
+and `status/` name source keys, and the lock and failure records are the
+transcoder's own.
 
 A CDN in front of `by-id/` is worth having: segment requests dominate, and they
 are perfectly cacheable. A re-encode in place never overwrites media, so a client

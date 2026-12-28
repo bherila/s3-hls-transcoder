@@ -24,6 +24,7 @@ type schedulerS3 struct {
 	etags                                      map[string]string
 	stallCoordinatorRead, stallCheckpointWrite bool
 	stallLockRead                              string
+	failStatus                                 bool
 }
 
 func schedulerFixture(t *testing.T) (OrchestratorOptions, *schedulerS3) {
@@ -90,7 +91,7 @@ func schedulerFixture(t *testing.T) (OrchestratorOptions, *schedulerS3) {
 		}
 		switch r.Method {
 		case http.MethodPut:
-			if bucket == f.failLock {
+			if bucket == f.failLock || (f.failStatus && strings.Contains(path, "/status/")) {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}

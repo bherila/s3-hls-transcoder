@@ -41,6 +41,18 @@ func (o ServeOptions) IsOneShot() bool {
 	return o.RedisURL == "" && o.WakeHTTPAddr == "" && o.FallbackSeconds == 0
 }
 
+// SweepSeconds is the longest wait between two passes of a long-running worker,
+// or 0 for a one-shot run.
+func (o ServeOptions) SweepSeconds() int {
+	if o.IsOneShot() {
+		return 0
+	}
+	if o.FallbackSeconds <= 0 {
+		return 900 // safety-net sweep cadence when running long-lived
+	}
+	return o.FallbackSeconds
+}
+
 // Serve runs the trigger mode selected by opts:
 //
 //   - one-shot (cron): no wake source and FallbackSeconds==0 — run a single
@@ -73,10 +85,7 @@ func Serve(ctx context.Context, opts ServeOptions) (RunSummary, error) {
 		return sum, nil
 	}
 
-	fallback := opts.FallbackSeconds
-	if fallback <= 0 {
-		fallback = 900 // safety-net sweep cadence when running long-lived
-	}
+	fallback := opts.SweepSeconds()
 	queue := opts.Queue
 	if queue == "" {
 		queue = "transcode:requests"

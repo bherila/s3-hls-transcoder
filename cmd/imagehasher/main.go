@@ -63,8 +63,8 @@ func main() {
 		WakeHTTPAddr:    getenv("IMAGEHASHER_WAKE_HTTP_ADDR", ""),
 		WakeHTTPToken:   os.Getenv("WAKE_HTTP_TOKEN"),
 		FallbackSeconds: envInt("POLL_FALLBACK_SECONDS", 0),
-		Run:             core.NewImageRunner(core.OrchestratorOptions{Config: cfg, Logger: logger}),
 	}
+	opts.Run = core.NewImageRunner(core.OrchestratorOptions{Config: cfg, Logger: logger, SweepSeconds: opts.SweepSeconds()})
 
 	sum, err := core.Serve(ctx, opts)
 	if err != nil {
