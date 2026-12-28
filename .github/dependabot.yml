@@ -25,3 +25,11 @@ updates:
     groups:
       github-actions:
         patterns: ["*"]
+
+  - package-ecosystem: terraform
+    directories: [/deploy/aws-lambda, /deploy/azure-batch]
+    schedule:
+      interval: weekly
+    groups:
+      terraform:
+        patterns: ["*"]

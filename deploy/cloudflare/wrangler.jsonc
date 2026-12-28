@@ -1,0 +1,22 @@
+// The Cloudflare side of cloud encoding. See ../README.md for the steps.
+// Secrets: ENCODE_TOKEN and ENCODER_ENV (the content of encoder.env.json).
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "video-encoder",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "containers": [
+    {
+      "class_name": "Encoder",
+      // Running encodes are left alone by a new deployment.
+      "scheduling_policy": "durable_object",
+      "images": { "encoder": { "dockerfile": "../../Dockerfile", "build_context": "../.." } }
+    }
+  ],
+  "durable_objects": { "bindings": [{ "name": "ENCODER", "class_name": "Encoder" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Encoder"] }],
+  // One encoder's machine. Most Cloudflare allows by default: 8 vCPU, 24 GiB
+  // of memory and 40 GB of disk. The disk holds the source and its output.
+  "vars": { "INSTANCE": "{\"vcpu\": 4, \"memoryMib\": 12288, \"diskMb\": 20000}" },
+  "observability": { "enabled": true }
+}

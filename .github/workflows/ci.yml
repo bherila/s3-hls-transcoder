@@ -82,6 +82,34 @@ jobs:
           REQUIRE_FFMPEG: "1"
           REQUIRE_IMAGEMAGICK: "1"
 
+  # What deploy/ sets up in a cloud, checked without any account.
+  deploy:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.17.3"
+
+      - run: terraform fmt -check -recursive deploy
+
+      - name: Test the Terraform modules
+        run: |
+          for module in aws-lambda azure-batch; do
+            terraform -chdir="deploy/$module" init -backend=false -input=false -lockfile=readonly
+            terraform -chdir="deploy/$module" test
+          done
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Test the Cloudflare Worker
+        run: node --test deploy/cloudflare/worker.test.mjs
+
   # The publish workflows only run on main, so build both images here first.
   # The build job tests with Ubuntu's ffmpeg; this one runs the same tests with
   # the ffmpeg the transcoder image ships, so a base-image bump is covered.

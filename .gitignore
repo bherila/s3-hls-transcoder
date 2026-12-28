@@ -31,3 +31,11 @@ yarn-error.log*
 # Scratch / tmp
 tmp/
 scratch/
+
+# Cloud encoding (deploy/): credentials, and Terraform state, which holds them too
+deploy/encoder.env.json
+*.tfvars
+*.tfstate
+*.tfstate.*
+.terraform/
+.wrangler/
