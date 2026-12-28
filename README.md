@@ -75,6 +75,10 @@ Test with hls.js, Safari (native HLS), or `ffplay` against a presigned/public UR
 
 For ongoing operation, run the published Docker image ([`Dockerfile`](./Dockerfile), [`Dockerfile.imagehasher`](./Dockerfile.imagehasher)) under your own supervisor (systemd, Docker restart policy, cron).
 
+## Setting it up with an agent
+
+[AGENTS.md](./AGENTS.md) points a coding agent to the [configure-transcoder skill](./.claude/skills/configure-transcoder/SKILL.md): the choices to make, the order, and how to check the result without printing keys.
+
 ## Quick reference
 
 | Want to                                         | Go to                                          |
