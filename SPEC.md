@@ -148,6 +148,7 @@ The budget is shared across all pairs. The Go worker additionally applies a cont
 - A failure on any single source key is logged, increments `failed`, and the loop continues with the next key. The Go worker releases the per-video lease on success, error or cancellation, and uses error tombstones to limit repeated failures on the same source version. The TypeScript worker leaves failed leases to expire after `lockTtlSeconds`.
 - A failure to acquire the global lock exits cleanly (return; not throw).
 - A failure to list a pair's exclusion markers skips that pair for the pass, cleanup included, and counts one `failed` (§1.1a). Nothing is tombstoned.
+- A failure during config load or overlap validation throws and aborts the run.
 
 ### 4.3 Source limits
 
@@ -160,7 +161,6 @@ Go worker only.
 2. **Repeated frames.** HLS output has a constant frame rate, so ffmpeg repeats frames to fill the gaps of a sparse source such as slides or a still screen. That is normal and never refused. Only the rate is bounded (`-fpsmax`), at the largest of: 60; 240, lowered so that the whole output stays within 1,296,000 frames (six hours at 60); and twice the source's real average rate. Below that bound, ffmpeg's own choice of rate is unchanged.
 3. **What ffmpeg may open.** ffmpeg and ffprobe only read local files or a pipe, never a URL, with an explicit protocol whitelist. A source must be one of the containers behind the accepted extensions (MP4/MOV/3GP, Matroska/WebM, AVI, ASF, FLV, MPEG program or transport stream, Ogg) or a bare MPEG, H.264 or HEVC video stream. Playlists and manifests (HLS, DASH, concat) are refused whatever their extension. The worker's own HLS output is read by its own playlist code, and only joined fMP4 fragments reach ffmpeg.
 4. **Existing outputs.** Content already encoded from a source longer than the limit stays published. `REENCODE_BELOW_VERSION`, `AUTO_CROP_BACKFILL`, `SCENE_BACKFILL` and `TRICKPLAY_BACKFILL` leave it alone, without downloading it when `metadata.json` records its duration, and pick it up if the limit is raised.
-- A failure during config load or overlap validation throws and aborts the run.
 
 ---
 
