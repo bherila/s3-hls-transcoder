@@ -156,6 +156,7 @@ func encodeCloudJob(ctx context.Context, cfg *Config, a pairArgs, job *cloudJob,
 	jobCfg.Ladder = set.Ladder
 	jobCfg.Trickplay, jobCfg.TrickplayIntervalSeconds = set.Trickplay, set.TrickplayIntervalSeconds
 	jobCfg.SceneThreshold, jobCfg.SceneThumbnailThreshold = set.SceneThreshold, set.SceneThumbnailThreshold
+	jobCfg.MaxSourceDurationSeconds = set.MaxSourceDurationSeconds
 	a.cfg, a.pair.AutoCrop = &jobCfg, set.AutoCrop
 
 	tempDir, err := os.MkdirTemp("", "cloudencoder-")

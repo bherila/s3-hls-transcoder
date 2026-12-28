@@ -697,6 +697,30 @@ func TestCloudLeavesLargeSourcesToTheHost(t *testing.T) {
 	}
 }
 
+// The host's length limit travels with the job, and its fallback applies the
+// same one: neither side encodes a source that the other would refuse.
+func TestCloudEncoderAppliesTheHostsLengthLimit(t *testing.T) {
+	const key = "videos/one.mp4"
+	f := newCloudFixture(t)
+	f.opts.Config.MaxSourceDurationSeconds = 2
+	f.putBytes("src", key, smallVideo(t, "testsrc2")) // three seconds
+	f.run()
+	if err := f.encode(f.dispatched()[0]); err == nil || !strings.Contains(err.Error(), "MAX_SOURCE_DURATION_SECONDS") {
+		t.Fatalf("error %v", err)
+	}
+	if sum := f.run(); sum.Failed != 1 || sum.Processed != 0 || sum.Dispatched != 0 {
+		t.Fatalf("summary %+v", sum)
+	}
+	if len(f.keys("dest/by-id/")) != 0 || f.mapping(key) != nil {
+		t.Fatal("a source over the limit was published")
+	}
+	var tomb ErrorTombstone
+	mustDecodeFake(t, f.fake, "dest", TombstoneKey(key), &tomb)
+	if tomb.Attempts != 1 || !strings.Contains(tomb.Error, "MAX_SOURCE_DURATION_SECONDS") {
+		t.Fatalf("tombstone %+v", tomb)
+	}
+}
+
 // setForTest changes a package variable until the test ends.
 func setForTest[T any](t *testing.T, v *T, value T) {
 	old := *v

@@ -294,7 +294,10 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 			if err != nil {
 				sum.Failed++
 				p.args.logger.Error("source processing failed", Fields{"sourceKey": source.Key, "error": err.Error()})
-				if cfg.ErrorTombstones && !errors.Is(err, errCloudUnavailable) {
+				// A check of content whose output already plays (outcomeCached)
+				// is not an attempt at the source, however long it takes.
+				slowCheck := outcome == outcomeCached && errors.Is(err, errEncodeTimeout)
+				if cfg.ErrorTombstones && !slowCheck && !errors.Is(err, errCloudUnavailable) {
 					writeFailureTombstone(p.work, p.args, source, err)
 				}
 				continue
@@ -331,6 +334,8 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 	return sum
 }
 
+var errEncodeTimeout = errors.New("not finished within ENCODE_TIMEOUT_SECONDS")
+
 // processWithTimeout runs process with the per-source time limit. Reaching the
 // limit is a failure of the source: unlike an interruption it counts toward its
 // tombstone, so a video this host cannot encode in time is not retried forever.
@@ -343,7 +348,7 @@ func processWithTimeout(ctx context.Context, cfg *Config, a pairArgs, source Sou
 		return 0, cause
 	}
 	if err != nil && ctx.Err() == nil && errors.Is(sctx.Err(), context.DeadlineExceeded) {
-		err = fmt.Errorf("not finished within ENCODE_TIMEOUT_SECONDS (%s): %w", formatFloat(cfg.EncodeTimeoutSeconds), err)
+		err = fmt.Errorf("%w (%s): %w", errEncodeTimeout, formatFloat(cfg.EncodeTimeoutSeconds), err)
 	}
 	return outcome, err
 }

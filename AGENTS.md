@@ -39,6 +39,10 @@ There was a TypeScript implementation (Lambda / Cloudflare Containers / local cr
 - Time values: `MAX_RUNTIME_SECONDS` (planned run length), self-imposed budget (`× 0.75`: no new source starts after it), lock TTL (`× 1.5`, renewed while held), and `ENCODE_TIMEOUT_SECONDS` (limit on one source, which may outlast the budget).
 - `MAX_RUNTIME_SECONDS` defaults to 3600s and is configurable.
 
+## Source files
+
+Uploads are untrusted. ffmpeg and ffprobe read them only from a local copy, through `sourceInput` / `restrictedInput` (`core/sourcelimits.go`), and a new step that decodes a source goes through `probeLimitedSource` first. See SPEC §4.3.
+
 ## Dedup
 
 Two layers in v1: (1) byte-hash of source bytes (SHA-256), (2) MPEG-7 video signature (via `ffmpeg -vf signature`) for advisory perceptual matching. Audio fingerprinting was rejected because many sources are silent. Perceptual matches are logged for review/tuning but are not used to reuse, repoint, or delete content unless a future ownership-aware design can prove the source is authorized to affect the matched content.
@@ -55,6 +59,7 @@ H.264 Main + AAC. Default rungs: 360p / 480p / 720p / 1080p, named for their **s
 
 ## Where to look
 
+- Setting up or changing a running worker: follow [.claude/skills/configure-transcoder/SKILL.md](./.claude/skills/configure-transcoder/SKILL.md), whichever agent you are. Update it when a setting is added, renamed or changes scope.
 - Architecture, env vars, decisions: [PLAN.md](./PLAN.md)
 - Behavioral contract: [SPEC.md](./SPEC.md)
 - App-integrator contract (what a consuming app must do): [docs/INTEGRATION.md](./docs/INTEGRATION.md)

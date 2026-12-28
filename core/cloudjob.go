@@ -114,6 +114,7 @@ type cloudSettings struct {
 	SceneAnalysis            bool         `json:"sceneAnalysis"`
 	SceneThreshold           float64      `json:"sceneThreshold"`
 	SceneThumbnailThreshold  float64      `json:"sceneThumbnailThreshold"`
+	MaxSourceDurationSeconds int          `json:"maxSourceDurationSeconds"`
 	// EncryptionKEK is the id of the wrapping key to encrypt with; empty means
 	// a clear output. An encoder without that key must refuse the job.
 	EncryptionKEK string `json:"encryptionKek,omitempty"`
@@ -616,6 +617,7 @@ func (q *cloudQueue) offer(ctx context.Context, a pairArgs, source SourceObject)
 			Ladder: a.cfg.Ladder, AutoCrop: a.pair.AutoCrop,
 			Trickplay: a.cfg.Trickplay, TrickplayIntervalSeconds: a.cfg.TrickplayIntervalSeconds,
 			SceneAnalysis: a.cfg.SceneAnalysis, SceneThreshold: a.cfg.SceneThreshold, SceneThumbnailThreshold: a.cfg.SceneThumbnailThreshold,
+			MaxSourceDurationSeconds: a.cfg.MaxSourceDurationSeconds,
 		},
 		DispatchedAt: now, ExpiresAt: now.Add(time.Duration(q.cfg.TimeoutSeconds * float64(time.Second))),
 	}

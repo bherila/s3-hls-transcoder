@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -16,7 +17,7 @@ import (
 // failure is logged and the source is encoded without a crop: bars are a
 // cosmetic matter and must never keep a video from playing. Only
 // cancellation is returned as an error.
-func measureAutoCrop(ctx context.Context, a pairArgs, localSource string, probe *ProbeResult, workDir, sourceKey string, known *AutoCropResult) (*AutoCropResult, error) {
+func measureAutoCrop(ctx context.Context, a pairArgs, localSource string, probe *ProbeResult, sourceKey string, known *AutoCropResult) (*AutoCropResult, error) {
 	mode := a.pair.AutoCrop
 	if mode == "" || mode == AutoCropOff {
 		return nil, nil
@@ -28,7 +29,7 @@ func measureAutoCrop(ctx context.Context, a pairArgs, localSource string, probe 
 		return &res, nil
 	}
 	started := time.Now()
-	res, err := DetectAutoCrop(ctx, localSource, probe.FrameWidth, probe.FrameHeight, workDir)
+	res, err := DetectAutoCrop(ctx, localSource, probe.FrameWidth, probe.FrameHeight, a.cfg.MaxSourceDurationSeconds)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -53,12 +54,11 @@ func (a pairArgs) autoCropBackfillDue(m SourceMapping) bool {
 
 // autoCropBackfillNeedsReencode checks already-encoded content for black bars
 // (AUTO_CROP_BACKFILL). A current measurement in metadata.json is reused;
-// otherwise the source is measured in place through a presigned URL, which
-// reads the whole object but decodes only its keyframes. Under AUTO_CROP=on
-// content with bars it was not cropped for is re-encoded (the measurement is
-// returned so the encode need not repeat it); everything else has the
-// measurement recorded in metadata.json and the mapping stamped, so it is not
-// checked again until the mode or detector changes. Content already encoded
+// otherwise the source is downloaded once and measured from its keyframes.
+// Under AUTO_CROP=on content with bars it was not cropped for is re-encoded
+// (the measurement is returned so the encode need not repeat it); everything
+// else has the measurement recorded in metadata.json and the mapping stamped,
+// so it is not checked again until the mode or detector changes. Content already encoded
 // with a crop is never re-encoded to put the bars back.
 //
 // The content is already playable, so a check that cannot be completed (a
@@ -98,13 +98,18 @@ func autoCropBackfillNeedsReencode(ctx context.Context, a pairArgs, source Sourc
 	}
 
 	res := md.AutoCrop
-	if res == nil || res.DetectorVersion < AutoCropDetectorVersion {
+	measure := res == nil || res.DetectorVersion < AutoCropDetectorVersion
+	if (measure || mode == AutoCropOn && res.Crop != nil) && exceedsSourceLimit(md.Source.DurationSeconds, a.cfg.MaxSourceDurationSeconds) {
+		// Neither measuring nor re-encoding it would be allowed.
+		return skip("the source is longer than MAX_SOURCE_DURATION_SECONDS", nil)
+	}
+	if measure {
 		started := time.Now()
 		measured, err := measureMappedSource(ctx, a, source.Key)
 		if err != nil {
 			return skip("measuring the source failed", err)
 		}
-		// The presigned URL names only the key: make sure the bytes measured
+		// The download names only the key: make sure the bytes measured
 		// are still the ones this content was encoded from, so a replacement
 		// uploaded meanwhile cannot lend its bars to the old content.
 		same, err := sourceUnchanged(ctx, a, source.Key, existing.SourceEtag, existing.SourceSize)
@@ -134,22 +139,22 @@ func autoCropBackfillNeedsReencode(ctx context.Context, a pairArgs, source Sourc
 	return false, nil, stamp()
 }
 
-// measureMappedSource probes and measures a source object in place.
+// measureMappedSource downloads a source object, then probes and measures it.
 func measureMappedSource(ctx context.Context, a pairArgs, key string) (*AutoCropResult, error) {
-	url, err := PresignGet(ctx, a.sourceClient, a.pair.Source.Bucket, key, 15*time.Minute)
-	if err != nil {
-		return nil, err
-	}
-	probe, err := ProbeSource(ctx, url)
-	if err != nil {
-		return nil, err
-	}
 	workDir, err := os.MkdirTemp("", "autocrop-")
 	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(workDir)
-	return DetectAutoCrop(ctx, url, probe.FrameWidth, probe.FrameHeight, workDir)
+	localSource := filepath.Join(workDir, "source")
+	if _, err := DownloadAndHash(ctx, a.sourceClient, a.pair.Source.Bucket, key, localSource); err != nil {
+		return nil, err
+	}
+	probe, err := probeLimitedSource(ctx, localSource, a.cfg.MaxSourceDurationSeconds)
+	if err != nil {
+		return nil, err
+	}
+	return DetectAutoCrop(ctx, localSource, probe.FrameWidth, probe.FrameHeight, a.cfg.MaxSourceDurationSeconds)
 }
 
 // sourceUnchanged reports whether the source object still has the ETag and

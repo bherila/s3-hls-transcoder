@@ -335,6 +335,13 @@ operator-facing string — surface it in an admin view, not to end users, and do
 not parse it. Re-uploading a fixed file under the same key changes the ETag,
 which clears the block automatically.
 
+Two limits produce such a failure for a file that is not broken. A video longer
+than the deployment's `MAX_SOURCE_DURATION_SECONDS` (default six hours) is never
+encoded: check the length when accepting an upload if yours can be longer. A
+video that cannot be encoded within `ENCODE_TIMEOUT_SECONDS` (default six hours of
+work) is given up after the same number of attempts. After raising either limit, an operator deletes
+`errors/<source-key>.json` to have the file tried again.
+
 ### How long "processing" lasts
 
 That is a deployment property, not a contract. A cron-driven deployment

@@ -91,6 +91,10 @@ func (b *analysisBackfill) analyse(ctx context.Context, a pairArgs, c backfillCa
 	if md == nil || b.current(md) {
 		return false, false, nil
 	}
+	if exceedsSourceLimit(md.Source.DurationSeconds, a.cfg.MaxSourceDurationSeconds) {
+		a.logger.Info(b.purpose+" backfill: longer than MAX_SOURCE_DURATION_SECONDS; skipping", Fields{"sourceKey": c.sourceKey, "contentId": c.contentID})
+		return false, false, nil
+	}
 
 	lease, err := AcquireLease(ctx, AcquireOptions{
 		Client: a.destClient, Bucket: dest, Platform: a.cfg.Platform,
@@ -133,12 +137,12 @@ func backfillScenes(ctx context.Context, a pairArgs, c backfillCandidate, md *Ou
 		return false, nil
 	}
 
+	probe, err := probeLimitedSource(ctx, localSource, a.cfg.MaxSourceDurationSeconds)
+	if err != nil {
+		return false, err
+	}
 	if md.Source.FrameRate == "" {
-		if probe, err := ProbeSource(ctx, localSource); err == nil {
-			md.Source.FrameRate = probe.FrameRate
-		} else if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
+		md.Source.FrameRate = probe.FrameRate
 	}
 	if err := publishSceneAnalysis(ctx, a, c.contentID, localSource, md.Source.DurationSeconds, tempDir, bucketHLSGetter(a, c.contentID), md); err != nil {
 		return false, err

@@ -92,12 +92,36 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (outcom
 		return 0, err
 	}
 	reencode := false
+	// blocked reports a source version that failed too often to try again.
+	blocked := func() (bool, error) {
+		if !a.cfg.ErrorTombstones {
+			return false, nil
+		}
+		tomb, err := ReadTombstone(ctx, a.destClient, dest, source.Key)
+		if err != nil || !tomb.Blocks(source.ETag, source.Size, a.cfg.TombstoneMaxAttempts) {
+			return false, err
+		}
+		a.logger.Info("skipping tombstoned source", Fields{"sourceKey": source.Key, "attempts": tomb.Attempts})
+		return true, nil
+	}
 	// knownCrop is a black-bar measurement of the mapped content made by the
 	// AUTO_CROP backfill check, reused if these are still the same bytes.
 	var knownCrop *AutoCropResult
 	if IsCachedMapping(existing, source.ETag, source.Size) {
+		legacy := a.cfg.ReencodeBelowVersion != "" && versionBelow(existing.EncoderVersion, a.cfg.ReencodeBelowVersion)
+		cropDue := a.autoCropBackfillDue(*existing)
+		if legacy || cropDue {
+			// Both checks download the source and may lead to a re-encode. One
+			// that kept failing is left alone: its existing output still plays.
+			if skip, err := blocked(); err != nil {
+				return 0, err
+			} else if skip {
+				a.noteCachedSource(source, *existing)
+				return outcomeCached, nil
+			}
+		}
 		switch {
-		case a.cfg.ReencodeBelowVersion != "" && versionBelow(existing.EncoderVersion, a.cfg.ReencodeBelowVersion):
+		case legacy:
 			stale, err := legacyOutputNeedsReencode(ctx, a, source, *existing)
 			if err != nil {
 				return 0, err
@@ -107,10 +131,11 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (outcom
 				return outcomeCached, nil
 			}
 			a.logger.Info("re-encoding legacy output", Fields{"sourceKey": source.Key, "contentId": existing.ContentID, "encoderVersion": existing.EncoderVersion})
-		case a.autoCropBackfillDue(*existing):
+		case cropDue:
 			stale, measured, err := autoCropBackfillNeedsReencode(ctx, a, source, *existing)
 			if err != nil {
-				return 0, err
+				// Not an attempt at the source: its output already plays.
+				return outcomeCached, err
 			}
 			if !stale {
 				a.noteCachedSource(source, *existing)
@@ -127,15 +152,10 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (outcom
 	}
 
 	// 2. Tombstone check — skip a deterministically-broken source version.
-	if a.cfg.ErrorTombstones {
-		tomb, err := ReadTombstone(ctx, a.destClient, dest, source.Key)
-		if err != nil {
-			return 0, err
-		}
-		if tomb.Blocks(source.ETag, source.Size, a.cfg.TombstoneMaxAttempts) {
-			a.logger.Info("skipping tombstoned source", Fields{"sourceKey": source.Key, "attempts": tomb.Attempts})
-			return outcomeTombstoned, nil
-		}
+	if skip, err := blocked(); err != nil {
+		return 0, err
+	} else if skip {
+		return outcomeTombstoned, nil
 	}
 
 	// A re-encode replaces an output that is live, and is always done here.
@@ -286,10 +306,11 @@ type encodePlan struct {
 	fingerprint                     *VideoFingerprint
 }
 
-// planEncode probes the source, measures its black bars (AUTO_CROP), picks the
+// planEncode probes the source, refusing one longer than
+// MAX_SOURCE_DURATION_SECONDS, measures its black bars (AUTO_CROP), picks the
 // ladder and fingerprints it.
 func planEncode(ctx context.Context, a pairArgs, sourceKey, localSource, tempDir string, knownCrop *AutoCropResult) (*encodePlan, error) {
-	probe, err := ProbeSource(ctx, localSource)
+	probe, err := probeLimitedSource(ctx, localSource, a.cfg.MaxSourceDurationSeconds)
 	if err != nil {
 		return nil, err
 	}
@@ -304,7 +325,7 @@ func planEncode(ctx context.Context, a pairArgs, sourceKey, localSource, tempDir
 
 	// A crop keeps the rungs chosen for the full frame and only drops the bars
 	// from each.
-	if p.autoCrop, err = measureAutoCrop(ctx, a, localSource, probe, tempDir, sourceKey, knownCrop); err != nil {
+	if p.autoCrop, err = measureAutoCrop(ctx, a, localSource, probe, sourceKey, knownCrop); err != nil {
 		return nil, err
 	}
 	p.ladder = computeEffectiveLadder(a.cfg.Ladder, probe.Width, probe.Height, probe.BitrateKbps, probe.VideoCodec)
@@ -316,7 +337,7 @@ func planEncode(ctx context.Context, a pairArgs, sourceKey, localSource, tempDir
 		a.logger.Info("removing black bars", Fields{"sourceKey": sourceKey, "crop": p.crop, "frameWidth": probe.FrameWidth, "frameHeight": probe.FrameHeight})
 	}
 
-	if p.fingerprint, err = FingerprintVideo(ctx, localSource, 2); err != nil {
+	if p.fingerprint, err = FingerprintVideo(ctx, localSource, 2, a.cfg.MaxSourceDurationSeconds); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -329,7 +350,11 @@ func (p *encodePlan) encode(ctx context.Context, a pairArgs, contentID, outputDi
 	if err := TranscodeToHLS(ctx, TranscodeOptions{
 		Input: p.localSource, OutputDir: outputDir, Ladder: p.ladder, HasAudio: p.probe.HasAudio,
 		Crop: p.crop, ToneMapTransfer: p.toneMap, ConvertToYUV420: p.probe.NeedsYUV420(),
+		MaxDurationSeconds: a.cfg.MaxSourceDurationSeconds, MaxFrameRate: p.probe.MaxFrameRate,
 	}); err != nil {
+		return nil, err
+	}
+	if err := checkEncodedLength(outputDir, p.ladder[0].Name, a.cfg.MaxSourceDurationSeconds); err != nil {
 		return nil, err
 	}
 
@@ -339,7 +364,7 @@ func (p *encodePlan) encode(ctx context.Context, a pairArgs, contentID, outputDi
 	var track *TrickplayTrack
 	var trackErr error
 	if a.cfg.Trickplay {
-		track, trackErr = renderTrickplay(ctx, localHLSGetter(outputDir), previews, a.cfg.TrickplayIntervalSeconds)
+		track, trackErr = renderTrickplay(ctx, localHLSGetter(outputDir), previews, a.cfg.TrickplayIntervalSeconds, a.cfg.MaxSourceDurationSeconds)
 	}
 
 	encryption, err := a.pair.hls.prepareOutput(ctx, contentID, outputDir)
@@ -450,7 +475,7 @@ func uploadSceneAnalysis(ctx context.Context, a pairArgs, contentID, localSource
 		return err
 	}
 	analysis, err := AnalyzeScenes(actx, SceneOptions{
-		Input: localSource, ContentID: contentID, DurationSeconds: durationSeconds,
+		Input: localSource, ContentID: contentID, DurationSeconds: durationSeconds, MaxDurationSeconds: a.cfg.MaxSourceDurationSeconds,
 		Threshold: a.cfg.SceneThreshold, ThumbnailThreshold: a.cfg.SceneThumbnailThreshold,
 		PlaybackLeadSeconds: lead, OutputDir: outDir, Crop: md.AppliedCrop(), ToneMap: md.SceneToneMap(),
 	})
@@ -474,10 +499,11 @@ func uploadSceneAnalysis(ctx context.Context, a pairArgs, contentID, localSource
 
 // legacyOutputNeedsReencode decides whether a mapping written by an encoder
 // older than REENCODE_BELOW_VERSION must be re-encoded (legacyOutputStale).
-// The source is probed in place through a presigned URL, so deciding costs a
-// few header reads, not a download. Content that another key already
-// re-encoded, or whose old output is still right, has its mapping restamped
-// so it is never checked again.
+// Deciding costs one download of the source: ffprobe only ever reads local
+// files. Content that another key already re-encoded, or whose old output is
+// still right, has its mapping restamped so it is never checked again. Content
+// known to be longer than MAX_SOURCE_DURATION_SECONDS could not be re-encoded,
+// so its output is kept and nothing is downloaded.
 func legacyOutputNeedsReencode(ctx context.Context, a pairArgs, source SourceObject, existing SourceMapping) (bool, error) {
 	dest := a.pair.Dest.Bucket
 	md, err := ReadMetadata(ctx, a.destClient, dest, existing.ContentID)
@@ -488,11 +514,21 @@ func legacyOutputNeedsReencode(ctx context.Context, a pairArgs, source SourceObj
 		return false, restampMapping(ctx, a, existing, md.EncoderVersion)
 	}
 
-	url, err := PresignGet(ctx, a.sourceClient, a.pair.Source.Bucket, source.Key, 15*time.Minute)
+	if md != nil && exceedsSourceLimit(md.Source.DurationSeconds, a.cfg.MaxSourceDurationSeconds) {
+		a.logger.Info("legacy output kept: its source is longer than MAX_SOURCE_DURATION_SECONDS", Fields{"sourceKey": source.Key, "contentId": existing.ContentID})
+		return false, nil
+	}
+
+	workDir, err := os.MkdirTemp("", "legacy-check-")
 	if err != nil {
 		return false, err
 	}
-	probe, err := ProbeSource(ctx, url)
+	defer os.RemoveAll(workDir)
+	localSource := filepath.Join(workDir, "source")
+	if _, err := DownloadAndHash(ctx, a.sourceClient, a.pair.Source.Bucket, source.Key, localSource); err != nil {
+		return false, err
+	}
+	probe, err := ProbeSource(ctx, localSource)
 	if err != nil {
 		return false, err
 	}

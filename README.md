@@ -79,6 +79,9 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o transcoder ./cmd/transcoder
 
 On shared hosting, check that the provider allows long, CPU-heavy processes. If it stops them, let a cloud do the encoding and set `CLOUD_ENCODE_FALLBACK=none`.
 
+Videos longer than six hours are refused unless `MAX_SOURCE_DURATION_SECONDS` is raised
+(`0` removes the limit); see [SPEC.md §4.3](./SPEC.md#43-source-limits).
+
 ## Prerequisites for development
 
 - **Go 1.27+**
@@ -113,6 +116,10 @@ With no wake source and no poll interval this runs one pass and exits. After it 
 Test with hls.js, Safari (native HLS), or `ffplay` against a presigned/public URL of the master playlist.
 
 For ongoing operation, run the published Docker image ([`Dockerfile`](./Dockerfile), [`Dockerfile.imagehasher`](./Dockerfile.imagehasher)) under your own supervisor (systemd, Docker restart policy, cron).
+
+## Setting it up with an agent
+
+[AGENTS.md](./AGENTS.md) points a coding agent to the [configure-transcoder skill](./.claude/skills/configure-transcoder/SKILL.md): the choices to make, the order, and how to check the result without printing keys.
 
 ## Quick reference
 

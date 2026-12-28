@@ -155,7 +155,8 @@ ffmpeg processes still consume resources independently.
   finished. Every held lock is renewed until then, so no other worker can take a
   pair in the meantime. A source may take up to `ENCODE_TIMEOUT_SECONDS`
   (default 21600); reaching it cancels its downloads, S3 calls and subprocesses
-  and counts as a failed attempt. Set it above the longest expected single
+  and counts as a failed attempt, so the video is given up after
+  `TOMBSTONE_MAX_ATTEMPTS`. Set it above the longest expected single
   encode on the host, and remember that it is also how long one video can hold
   up the other tenants. SIGTERM interrupts the source at once; it is retried on
   a later sweep without a failure tombstone. Lock release uses separate bounded
@@ -170,7 +171,7 @@ ffmpeg processes still consume resources independently.
   sweep of all pairs. Wake requests are coalesced signals, not tenant jobs.
   Tenant-specific queues, wake tokens and per-tenant encode policies are not
   introduced here. One shared HTTP token should be kept within trusted callers.
-- Ladder, cleanup, re-encode and tombstone options apply to every configured pair.
+- Ladder, cleanup, re-encode, tombstone and source length options apply to every configured pair.
   Use a separate worker when those policies must differ. Black-bar removal is
   set per pair: `AUTO_CROP` is the default, and a pair's root-level `autoCrop`
   (`off`, `detect` or `on`) overrides it. `AUTO_CROP_BACKFILL` applies to every

@@ -19,7 +19,7 @@ func TestTrickplayPortrait(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := t.TempDir()
-	track, err := renderTrickplay(context.Background(), localHLSGetter(hls), out, 2)
+	track, err := renderTrickplay(context.Background(), localHLSGetter(hls), out, 2, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
