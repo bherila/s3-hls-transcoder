@@ -16,9 +16,10 @@ Project: HLS video transcoder for S3-compatible buckets. Read **[PLAN.md](./PLAN
 ```
 core/   ← all real logic (config, locks, scan, mappings, ffmpeg/image pipelines, Serve loop)
 cmd/    ← worker entrypoints: transcoder, cloudencoder, framegrabber, imagehasher
+deploy/ ← cloud encoding on Cloudflare, AWS and Azure: runbook, Terraform, Worker
 ```
 
-There was a TypeScript implementation (Lambda / Cloudflare Containers / local cron); it was removed on 2026-12-07 because only the Go workers ran in production. Do not reintroduce a second implementation. Cloud encoding (`cmd/cloudencoder`) runs the same Go code from the same image: it only encodes, and the transcoder on the host remains the only writer of locks, indexes, mappings and tombstones. See `docs/CLOUD_ENCODING.md`.
+There was a TypeScript implementation (Lambda / Cloudflare Containers / local cron); it was removed on 2026-12-07 because only the Go workers ran in production. Do not reintroduce a second implementation. Cloud encoding (`cmd/cloudencoder`) runs the same Go code from the same image: it only encodes, and the transcoder on the host remains the only writer of locks, indexes, mappings and tombstones. Providers differ only in how a job is started (`core/clouddispatch.go`) and in `deploy/`; keep it that way. `deploy/cloudflare/worker.js` is the one piece of JavaScript, because Cloudflare starts containers only from a Worker. See `docs/CLOUD_ENCODING.md`.
 
 ## Bucket conventions
 
