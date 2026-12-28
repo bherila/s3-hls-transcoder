@@ -93,7 +93,8 @@ func (t TrickplayTrack) vtt(durationMs int) string {
 
 // renderTrickplay consumes the same CMAF bytes locally before encryption or
 // via the decrypting bucket reader for backfill. Never reapply crop or HDR.
-func renderTrickplay(ctx context.Context, get hlsObjectGetter, out string, interval int) (*TrickplayTrack, error) {
+// A stream longer than maxSeconds (0 is unlimited) is refused.
+func renderTrickplay(ctx context.Context, get hlsObjectGetter, out string, interval, maxSeconds int) (*TrickplayTrack, error) {
 	r, err := loadRendition(ctx, get, smallestVariant)
 	if err != nil {
 		return nil, err
@@ -102,6 +103,10 @@ func renderTrickplay(ctx context.Context, get hlsObjectGetter, out string, inter
 	duration := last.start + last.duration
 	if !(duration >= 0.001 && duration <= 100*3600-0.001) {
 		return nil, fmt.Errorf("invalid preview duration %g", duration)
+	}
+	// The last segment may end a little after the source's own length.
+	if exceedsSourceLimit(duration-timelineSlackSeconds, maxSeconds) {
+		return nil, sourceTooLong(duration, maxSeconds)
 	}
 	durationMs := int(math.Round(duration * 1000))
 	t := planTrickplay(r.variant, durationMs, interval)
@@ -116,8 +121,10 @@ func renderTrickplay(ctx context.Context, get hlsObjectGetter, out string, inter
 	// differences between EXTINF and decoded frame times, then trim exactly.
 	filter := fmt.Sprintf("fps=1/%d:start_time=0:round=up,scale=%d:%d,setsar=1,tpad=stop_mode=clone:stop=1,trim=end_frame=%d,tile=%dx%d",
 		t.Interval, t.TileWidth, t.TileHeight, count, sheetSide, sheetSide)
-	args := []string{"-hide_banner", "-loglevel", "error", "-xerror", "-f", "mp4", "-i", "pipe:0", "-map", "0:v:0", "-an", "-vf", filter,
-		"-fps_mode", "passthrough", "-q:v", "4", "-start_number", "0", filepath.Join(out, "sprite-%d.jpg")}
+	args := append([]string{"-hide_banner", "-loglevel", "error", "-xerror", "-f", "mp4"},
+		restrictedInput("pipe", renditionDemuxers, "pipe:0")...)
+	args = append(args, "-map", "0:v:0", "-an", "-vf", filter,
+		"-fps_mode", "passthrough", "-q:v", "4", "-start_number", "0", filepath.Join(out, "sprite-%d.jpg"))
 	input := &fragmentReader{fetch: r.fetch, paths: r.media.paths()}
 	if _, err := runAnalysisInput(ctx, findFfmpeg(), args, input, io.Discard, 0); err != nil {
 		return nil, fmt.Errorf("render trickplay: %w", err)
@@ -146,7 +153,7 @@ func backfillTrickplay(ctx context.Context, a pairArgs, c backfillCandidate, md 
 		return false, fmt.Errorf("metadata content ID mismatch")
 	}
 	out := filepath.Join(tempDir, "trickplay")
-	track, err := renderTrickplay(ctx, bucketHLSGetter(a, c.contentID), out, a.cfg.TrickplayIntervalSeconds)
+	track, err := renderTrickplay(ctx, bucketHLSGetter(a, c.contentID), out, a.cfg.TrickplayIntervalSeconds, a.cfg.MaxSourceDurationSeconds)
 	if err != nil {
 		return false, err
 	}

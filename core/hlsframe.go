@@ -374,8 +374,10 @@ func writeConcat(dest string, parts ...[]byte) error {
 
 // firstDecodeTime reads the raw decode timestamp of a file's first video packet.
 func firstDecodeTime(ctx context.Context, input string) (float64, error) {
-	cmd := exec.CommandContext(ctx, findFfprobe(), "-v", "error", "-select_streams", "v:0",
-		"-show_entries", "packet=dts_time", "-read_intervals", "%+#1", "-of", "csv=p=0", input)
+	args := append([]string{"-v", "error", "-select_streams", "v:0",
+		"-show_entries", "packet=dts_time", "-read_intervals", "%+#1", "-of", "csv=p=0"},
+		restrictedInput("file", renditionDemuxers, input)...)
+	cmd := exec.CommandContext(ctx, findFfprobe(), args...)
 	var out, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &stderr
 	if err := cmd.Run(); err != nil {
@@ -392,8 +394,10 @@ func firstDecodeTime(ctx context.Context, input string) (float64, error) {
 // firstPresentationTime is the earliest presentation time among a file's
 // first few decoded frames.
 func firstPresentationTime(ctx context.Context, input string) (float64, error) {
-	cmd := exec.CommandContext(ctx, findFfprobe(), "-v", "error", "-select_streams", "v:0",
-		"-show_entries", "frame=pts_time", "-read_intervals", "%+#8", "-of", "csv=p=0", input)
+	args := append([]string{"-v", "error", "-select_streams", "v:0",
+		"-show_entries", "frame=pts_time", "-read_intervals", "%+#8", "-of", "csv=p=0"},
+		restrictedInput("file", renditionDemuxers, input)...)
+	cmd := exec.CommandContext(ctx, findFfprobe(), args...)
 	var out, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &stderr
 	if err := cmd.Run(); err != nil {
@@ -419,9 +423,11 @@ func selectFrameJPEG(ctx context.Context, input string, target float64, out stri
 	if shortEdge > 0 {
 		vf += "," + shortEdgeScale(shortEdge)
 	}
-	cmd := exec.CommandContext(ctx, findFfmpeg(), "-hide_banner", "-loglevel", "error", "-y", "-copyts",
-		"-i", input, "-map", "0:v:0", "-an", "-vf", vf, "-frames:v", "1", "-fps_mode", "passthrough",
+	args := append([]string{"-hide_banner", "-loglevel", "error", "-y", "-copyts"},
+		restrictedInput("file", renditionDemuxers, input)...)
+	args = append(args, "-map", "0:v:0", "-an", "-vf", vf, "-frames:v", "1", "-fps_mode", "passthrough",
 		"-q:v", strconv.Itoa(quality), out)
+	cmd := exec.CommandContext(ctx, findFfmpeg(), args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	err := cmd.Run()

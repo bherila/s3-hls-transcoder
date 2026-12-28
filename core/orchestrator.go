@@ -74,12 +74,36 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 		return 0, err
 	}
 	reencode := false
+	// blocked reports a source version that failed too often to try again.
+	blocked := func() (bool, error) {
+		if !a.cfg.ErrorTombstones {
+			return false, nil
+		}
+		tomb, err := ReadTombstone(ctx, a.destClient, dest, source.Key)
+		if err != nil || !tomb.Blocks(source.ETag, source.Size, a.cfg.TombstoneMaxAttempts) {
+			return false, err
+		}
+		a.logger.Info("skipping tombstoned source", Fields{"sourceKey": source.Key, "attempts": tomb.Attempts})
+		return true, nil
+	}
 	// knownCrop is a black-bar measurement of the mapped content made by the
 	// AUTO_CROP backfill check, reused if these are still the same bytes.
 	var knownCrop *AutoCropResult
 	if IsCachedMapping(existing, source.ETag, source.Size) {
+		legacy := a.cfg.ReencodeBelowVersion != "" && versionBelow(existing.EncoderVersion, a.cfg.ReencodeBelowVersion)
+		cropDue := a.autoCropBackfillDue(*existing)
+		if legacy || cropDue {
+			// Both checks download the source and may lead to a re-encode. One
+			// that kept failing is left alone: its existing output still plays.
+			if skip, err := blocked(); err != nil {
+				return 0, err
+			} else if skip {
+				a.noteCachedSource(source, *existing)
+				return outcomeCached, nil
+			}
+		}
 		switch {
-		case a.cfg.ReencodeBelowVersion != "" && versionBelow(existing.EncoderVersion, a.cfg.ReencodeBelowVersion):
+		case legacy:
 			stale, err := legacyOutputNeedsReencode(ctx, a, source, *existing)
 			if err != nil {
 				return 0, err
@@ -89,10 +113,11 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 				return outcomeCached, nil
 			}
 			a.logger.Info("re-encoding legacy output", Fields{"sourceKey": source.Key, "contentId": existing.ContentID, "encoderVersion": existing.EncoderVersion})
-		case a.autoCropBackfillDue(*existing):
+		case cropDue:
 			stale, measured, err := autoCropBackfillNeedsReencode(ctx, a, source, *existing)
 			if err != nil {
-				return 0, err
+				// Not an attempt at the source: its output already plays.
+				return outcomeCached, err
 			}
 			if !stale {
 				a.noteCachedSource(source, *existing)
@@ -109,15 +134,10 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	}
 
 	// 2. Tombstone check — skip a deterministically-broken source version.
-	if a.cfg.ErrorTombstones {
-		tomb, err := ReadTombstone(ctx, a.destClient, dest, source.Key)
-		if err != nil {
-			return 0, err
-		}
-		if tomb.Blocks(source.ETag, source.Size, a.cfg.TombstoneMaxAttempts) {
-			a.logger.Info("skipping tombstoned source", Fields{"sourceKey": source.Key, "attempts": tomb.Attempts})
-			return outcomeTombstoned, nil
-		}
+	if skip, err := blocked(); err != nil {
+		return 0, err
+	} else if skip {
+		return outcomeTombstoned, nil
 	}
 
 	tempDir, err := os.MkdirTemp("", "transcoder-")
@@ -179,8 +199,9 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	}
 	defer releaseAfterRun(lease)
 
-	// 6. Probe.
-	probe, err := ProbeSource(ctx, localSource)
+	// 6. Probe, refusing a source longer than MAX_SOURCE_DURATION_SECONDS.
+	maxSeconds := a.cfg.MaxSourceDurationSeconds
+	probe, err := probeLimitedSource(ctx, localSource, maxSeconds)
 	if err != nil {
 		return 0, err
 	}
@@ -195,7 +216,7 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 
 	// 7. Black bars (AUTO_CROP), then the effective ladder. A crop keeps the
 	// rungs chosen for the full frame and only drops the bars from each.
-	autoCrop, err := measureAutoCrop(ctx, a, localSource, probe, tempDir, source.Key, knownCrop)
+	autoCrop, err := measureAutoCrop(ctx, a, localSource, probe, source.Key, knownCrop)
 	if err != nil {
 		return 0, err
 	}
@@ -210,7 +231,7 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	}
 
 	// 8. Fingerprint.
-	fp, err := FingerprintVideo(ctx, localSource, 2)
+	fp, err := FingerprintVideo(ctx, localSource, 2, maxSeconds)
 	if err != nil {
 		return 0, err
 	}
@@ -240,7 +261,10 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	// 10. Transcode.
 	outputDir := filepath.Join(tempDir, "hls")
 	a.logger.Info("transcoding", Fields{"sourceKey": source.Key, "rungs": rungNames(ladder)})
-	if err := TranscodeToHLS(ctx, TranscodeOptions{Input: localSource, OutputDir: outputDir, Ladder: ladder, HasAudio: probe.HasAudio, Crop: crop, ToneMapTransfer: toneMap, ConvertToYUV420: probe.NeedsYUV420()}); err != nil {
+	if err := TranscodeToHLS(ctx, TranscodeOptions{Input: localSource, OutputDir: outputDir, Ladder: ladder, HasAudio: probe.HasAudio, Crop: crop, ToneMapTransfer: toneMap, ConvertToYUV420: probe.NeedsYUV420(), MaxDurationSeconds: maxSeconds, MaxFrameRate: probe.MaxFrameRate}); err != nil {
+		return 0, err
+	}
+	if err := checkEncodedLength(outputDir, ladder[0].Name, maxSeconds); err != nil {
 		return 0, err
 	}
 
@@ -250,7 +274,7 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	var track *TrickplayTrack
 	if a.cfg.Trickplay {
 		out := filepath.Join(tempDir, "previews")
-		track, err = renderTrickplay(ctx, localHLSGetter(outputDir), out, a.cfg.TrickplayIntervalSeconds)
+		track, err = renderTrickplay(ctx, localHLSGetter(outputDir), out, a.cfg.TrickplayIntervalSeconds, maxSeconds)
 		if err == nil {
 			err = os.Rename(out, filepath.Join(outputDir, "trickplay"))
 		}
@@ -360,7 +384,7 @@ func publishSceneAnalysis(ctx context.Context, a pairArgs, contentID, localSourc
 		return err
 	}
 	analysis, err := AnalyzeScenes(actx, SceneOptions{
-		Input: localSource, ContentID: contentID, DurationSeconds: durationSeconds,
+		Input: localSource, ContentID: contentID, DurationSeconds: durationSeconds, MaxDurationSeconds: a.cfg.MaxSourceDurationSeconds,
 		Threshold: a.cfg.SceneThreshold, ThumbnailThreshold: a.cfg.SceneThumbnailThreshold,
 		PlaybackLeadSeconds: lead, OutputDir: outDir, Crop: md.AppliedCrop(), ToneMap: md.SceneToneMap(),
 	})
@@ -387,10 +411,11 @@ func publishSceneAnalysis(ctx context.Context, a pairArgs, contentID, localSourc
 
 // legacyOutputNeedsReencode decides whether a mapping written by an encoder
 // older than REENCODE_BELOW_VERSION must be re-encoded (legacyOutputStale).
-// The source is probed in place through a presigned URL, so deciding costs a
-// few header reads, not a download. Content that another key already
-// re-encoded, or whose old output is still right, has its mapping restamped
-// so it is never checked again.
+// Deciding costs one download of the source: ffprobe only ever reads local
+// files. Content that another key already re-encoded, or whose old output is
+// still right, has its mapping restamped so it is never checked again. Content
+// known to be longer than MAX_SOURCE_DURATION_SECONDS could not be re-encoded,
+// so its output is kept and nothing is downloaded.
 func legacyOutputNeedsReencode(ctx context.Context, a pairArgs, source SourceObject, existing SourceMapping) (bool, error) {
 	dest := a.pair.Dest.Bucket
 	md, err := ReadMetadata(ctx, a.destClient, dest, existing.ContentID)
@@ -401,11 +426,21 @@ func legacyOutputNeedsReencode(ctx context.Context, a pairArgs, source SourceObj
 		return false, restampMapping(ctx, a, existing, md.EncoderVersion)
 	}
 
-	url, err := PresignGet(ctx, a.sourceClient, a.pair.Source.Bucket, source.Key, 15*time.Minute)
+	if md != nil && exceedsSourceLimit(md.Source.DurationSeconds, a.cfg.MaxSourceDurationSeconds) {
+		a.logger.Info("legacy output kept: its source is longer than MAX_SOURCE_DURATION_SECONDS", Fields{"sourceKey": source.Key, "contentId": existing.ContentID})
+		return false, nil
+	}
+
+	workDir, err := os.MkdirTemp("", "legacy-check-")
 	if err != nil {
 		return false, err
 	}
-	probe, err := ProbeSource(ctx, url)
+	defer os.RemoveAll(workDir)
+	localSource := filepath.Join(workDir, "source")
+	if _, err := DownloadAndHash(ctx, a.sourceClient, a.pair.Source.Bucket, source.Key, localSource); err != nil {
+		return false, err
+	}
+	probe, err := ProbeSource(ctx, localSource)
 	if err != nil {
 		return false, err
 	}

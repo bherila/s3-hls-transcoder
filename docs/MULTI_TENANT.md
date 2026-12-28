@@ -154,10 +154,11 @@ ffmpeg processes still consume resources independently.
 - The runtime budget is shared by every pair and includes in-flight work.
   Set `MAX_RUNTIME_SECONDS × BUDGET_MULTIPLIER` above the longest expected
   single encode; a video that cannot finish within that budget will be retried
-  after its source scan wraps. This replaces the previous Go behavior that let an in-flight
+  after its source scan wraps, and given up after `TOMBSTONE_MAX_ATTEMPTS` runs
+  in which it had at least 90% of the budget. This replaces the previous Go behavior that let an in-flight
   encode overrun the budget and potentially outlive its lock.
-  Its deadline cancels downloads, S3 calls and subprocesses. Interrupted work is
-  retried on a later sweep without a failure tombstone; lock release uses a
+  Its deadline cancels downloads, S3 calls and subprocesses. Other interrupted
+  work is retried on a later sweep without a failure tombstone; lock release uses a
   separate bounded contexts. Scheduler finalization allocates up to five seconds
   to progress writes and reserves up to five more for individual lock-release
   attempts, so an unavailable destination does not consume every release's
@@ -169,7 +170,7 @@ ffmpeg processes still consume resources independently.
   sweep of all pairs. Wake requests are coalesced signals, not tenant jobs.
   Tenant-specific queues, wake tokens and per-tenant encode policies are not
   introduced here. One shared HTTP token should be kept within trusted callers.
-- Ladder, cleanup, re-encode and tombstone options apply to every configured pair.
+- Ladder, cleanup, re-encode, tombstone and source length options apply to every configured pair.
   Use a separate worker when those policies must differ. Black-bar removal is
   set per pair: `AUTO_CROP` is the default, and a pair's root-level `autoCrop`
   (`off`, `detect` or `on`) overrides it. `AUTO_CROP_BACKFILL` applies to every

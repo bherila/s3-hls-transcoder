@@ -52,8 +52,8 @@ Configurable via `HLS_LADDER` env var (JSON array).
 Encoders before 0.2.0 fit every source into the ladder's landscape boxes, so portrait, square,
 4:3 and rotated phone video came out letterboxed or pillarboxed. Set
 `REENCODE_BELOW_VERSION=0.2.0` on a worker to fix existing outputs: a mapping written by an
-older encoder is no longer a cache hit. The source is probed in place through a presigned URL
-(header reads, no download); if its display aspect matches the ladder's, the old output was
+older encoder is no longer a cache hit. The source is downloaded to a temporary file and probed
+there (ffmpeg and ffprobe never read a URL); if its display aspect matches the ladder's, the old output was
 already right and the mapping and metadata are just restamped. Otherwise it is re-encoded over
 the same `by-id/<contentId>/` tree. Content another key already re-encoded is restamped too, so
 each output is checked once. Unset the variable once a full sweep reports no re-encodes.
@@ -61,7 +61,7 @@ each output is checked once. Unset the variable once a full sweep reports no re-
 0.3.0 tone-maps HDR sources (HLG, PQ) to SDR BT.709 (see below). With
 `REENCODE_BELOW_VERSION=0.3.0`, an older output is re-encoded when its source probes as HDR
 and its metadata lacks `toneMapped`, and restamped otherwise, so an SDR library costs one
-probe per video, not a re-encode. The layout check above still applies to outputs from before
+download and probe per video, not a re-encode. The layout check above still applies to outputs from before
 0.2.0.
 
 ### HDR sources
@@ -298,6 +298,7 @@ Each pair JSON object:
 | `SCENE_THUMBNAIL_THRESHOLD`   |    no    | `12`                 | Lowest cut score that gets a thumbnail                                        |
 | `SCENE_BACKFILL`              |    no    | `false`              | Go worker: also analyse previously encoded content, after each sweep          |
 | `SCENE_BACKFILL_MAX_PER_RUN`  |    no    | `5`                  | Most contents backfilled per run                                              |
+| `MAX_SOURCE_DURATION_SECONDS` |    no    | `21600`              | Go worker: longest source encoded or analysed; `0` = no limit (SPEC §4.3)     |
 | `MAX_RUNTIME_SECONDS`         |    no    | platform default     | Self-imposed runtime budget ceiling                                           |
 | `LOCK_TTL_MULTIPLIER`         |    no    | `1.5`                | Lock TTL = `MAX_RUNTIME × this`                                               |
 | `BUDGET_MULTIPLIER`           |    no    | `0.75`               | Budget = `MAX_RUNTIME × this`                                                 |

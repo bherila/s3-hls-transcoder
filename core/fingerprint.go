@@ -33,16 +33,17 @@ type VideoFingerprint struct {
 }
 
 // FingerprintVideo samples input at fps=1/interval, scales each frame to 9x8
-// grayscale, and dHashes it. intervalSeconds <= 0 defaults to 2.
-func FingerprintVideo(ctx context.Context, input string, intervalSeconds float64) (*VideoFingerprint, error) {
+// grayscale, and dHashes it. intervalSeconds <= 0 defaults to 2. The source is
+// read up to maxSeconds (0 is unlimited).
+func FingerprintVideo(ctx context.Context, input string, intervalSeconds float64, maxSeconds int) (*VideoFingerprint, error) {
 	if intervalSeconds <= 0 {
 		intervalSeconds = 2
 	}
 	vf := fmt.Sprintf("fps=1/%s,scale=%d:%d:flags=lanczos,format=gray",
 		strconv.FormatFloat(intervalSeconds, 'g', -1, 64), frameW, frameH)
 
-	cmd := exec.CommandContext(ctx, findFfmpeg(), "-i", input, "-vf", vf,
-		"-f", "rawvideo", "-pix_fmt", "gray", "-")
+	args := append(sourceInput(input, maxSeconds), "-vf", vf, "-f", "rawvideo", "-pix_fmt", "gray", "-")
+	cmd := exec.CommandContext(ctx, findFfmpeg(), args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
