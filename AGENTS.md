@@ -54,6 +54,7 @@ H.264 Main + AAC. Default rungs: 360p / 480p / 720p / 1080p, named for their **s
 
 ## Where to look
 
+- Setting up or changing a running worker: follow [.claude/skills/configure-transcoder/SKILL.md](./.claude/skills/configure-transcoder/SKILL.md), whichever agent you are. Update it when a setting is added, renamed or changes scope.
 - Architecture, env vars, decisions: [PLAN.md](./PLAN.md)
 - Behavioral contract: [SPEC.md](./SPEC.md)
 - App-integrator contract (what a consuming app must do): [docs/INTEGRATION.md](./docs/INTEGRATION.md)
