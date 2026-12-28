@@ -316,26 +316,28 @@ func (p *encodePlan) encode(ctx context.Context, a pairArgs, contentID, outputDi
 		return nil, err
 	}
 
-	// Render optional previews from the final clear rendition. Only move
-	// complete tracks into the upload tree. Preview errors must never
-	// tombstone an otherwise playable source.
+	// Render optional previews from the final clear rendition. Preview errors
+	// must never tombstone an otherwise playable source.
+	previews := filepath.Join(p.tempDir, "previews")
 	var track *TrickplayTrack
+	var trackErr error
 	if a.cfg.Trickplay {
-		out := filepath.Join(p.tempDir, "previews")
-		var err error
-		track, err = renderTrickplay(ctx, localHLSGetter(outputDir), out, a.cfg.TrickplayIntervalSeconds)
-		if err == nil {
-			err = os.Rename(out, filepath.Join(outputDir, "trickplay"))
-		}
-		if err != nil {
-			track = nil
-			a.logger.Error("trickplay failed; publishing without previews", Fields{"contentId": contentID, "error": err.Error()})
-		}
+		track, trackErr = renderTrickplay(ctx, localHLSGetter(outputDir), previews, a.cfg.TrickplayIntervalSeconds)
 	}
 
 	encryption, err := a.pair.hls.prepareOutput(ctx, contentID, outputDir)
 	if err != nil {
 		return nil, err
+	}
+	// Previews stay in the clear, and prepareOutput refuses clear files in the
+	// tree it encrypts. Only a complete track is moved into the tree.
+	if track != nil {
+		if trackErr = os.Rename(previews, filepath.Join(outputDir, "trickplay")); trackErr != nil {
+			track = nil
+		}
+	}
+	if trackErr != nil {
+		a.logger.Error("trickplay failed; publishing without previews", Fields{"contentId": contentID, "error": trackErr.Error()})
 	}
 	return &OutputMetadata{
 		Trickplay: track, Encryption: encryption, ContentID: contentID,
