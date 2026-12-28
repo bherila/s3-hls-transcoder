@@ -48,10 +48,10 @@ func main() {
 		WakeHTTPAddr:    os.Getenv("WAKE_HTTP_ADDR"),
 		WakeHTTPToken:   os.Getenv("WAKE_HTTP_TOKEN"),
 		FallbackSeconds: envInt("POLL_FALLBACK_SECONDS", 0),
-		Run:             core.NewTranscoderRunner(core.OrchestratorOptions{Config: cfg, Logger: logger}),
 		Await:           func(ctx context.Context) bool { return core.AwaitCloudResult(ctx, cfg, logger) },
 		AwaitFor:        time.Duration(core.ComputeBudgetSeconds(cfg.MaxRuntimeSeconds, cfg.BudgetMultiplier) * float64(time.Second)),
 	}
+	opts.Run = core.NewTranscoderRunner(core.OrchestratorOptions{Config: cfg, Logger: logger, SweepSeconds: opts.SweepSeconds()})
 
 	sum, err := core.Serve(ctx, opts)
 	if err != nil {

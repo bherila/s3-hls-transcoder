@@ -111,6 +111,8 @@ videos_hls/
     <id>.json                       ← reverse index: source keys pointing at <id>
   cloud-jobs/
     <id>/job.json, claim.json, upload.json, result.json  ← open cloud encodes (docs/CLOUD_ENCODING.md)
+  status/
+    transcoder.json, imagehasher.json  ← what the worker is doing, for an admin view
 ```
 
 The `by-id/` directory + `<scheme>:<id>` content IDs leave room for future identifier types (e.g., `psig:` for stronger perceptual matches) without schema migration.

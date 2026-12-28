@@ -31,6 +31,7 @@ There was a TypeScript implementation (Lambda / Cloudflare Containers / local cr
   - `mappings/<source-path>.json` — source path → content ID lookup
   - `fingerprints/` — perceptual signatures + index
   - `.transcoder.lock` — single-runner lock at bucket root
+  - `status/<worker>.json` — what the worker is doing; apps read it, workers never do
 - Always include the scheme prefix (`sha256:`) on content IDs — leaves room for `psig:` (perceptual) IDs later.
 
 ## Locking

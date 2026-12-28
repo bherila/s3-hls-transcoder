@@ -62,7 +62,8 @@ Source-vs-source and dest-vs-dest sharing _is_ allowed.
 ├── fingerprints/
 │   ├── index.json                                  ← perceptual lookup index
 │   └── <contentId>.bin                             ← raw fingerprint bytes
-└── cloud-jobs/<id>/                                ← open cloud encodes (transient, private)
+├── cloud-jobs/<id>/                                ← open cloud encodes (transient, private)
+└── status/transcoder.json, imagehasher.json        ← what the worker is doing (advisory, private)
 ```
 
 Key invariants:
@@ -70,6 +71,7 @@ Key invariants:
 - **Content IDs are scheme-prefixed.** v1 emits only `sha256:<hex>`. The directory layout reserves room for future schemes (e.g., `psig:`) without migration.
 - **Mapping keys preserve the source path verbatim**, with `mappings/` prefix and `.json` suffix. A source key `videos/2024/intro.mp4` maps to `mappings/videos/2024/intro.mp4.json`.
 - The system **never deletes from the source bucket**, even when `CLEANUP_DELETED_SOURCES=true`.
+- **`status/` is advisory.** Only the holder of the pair lock writes it: at least once a minute during a pass, soon after the source being processed changes, and once more as `idle` before the lock is released. A pair's file names only that pair's sources. No worker reads it, and a failed write is logged and never fails a pass. Fields are in [docs/INTEGRATION.md](./docs/INTEGRATION.md#is-the-worker-running).
 
 ---
 

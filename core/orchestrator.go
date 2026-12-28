@@ -14,6 +14,11 @@ import (
 type OrchestratorOptions struct {
 	Config *Config
 	Logger *Logger
+	// SweepSeconds is the longest wait between two passes, for the status
+	// object (ServeOptions.SweepSeconds); 0 under cron.
+	SweepSeconds int
+
+	statusInterval time.Duration // 0 means defaultStatusInterval
 }
 
 // RunSummary is the per-invocation outcome.

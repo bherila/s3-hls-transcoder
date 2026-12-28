@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -78,10 +79,16 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 	if !images && cfg.Trickplay && cfg.TrickplayBackfill && cfg.TrickplayBackfillMaxPerRun > 0 {
 		previews = newTrickplayBackfill(cfg.TrickplayBackfillMaxPerRun)
 	}
+	maxAttempts := 0
+	if cfg.ErrorTombstones {
+		maxAttempts = cfg.TombstoneMaxAttempts
+	}
+	status := startStatusReporter(parent, images, opts.SweepSeconds, maxAttempts, cmp.Or(opts.statusInterval, defaultStatusInterval))
 	// Cleanup must have a live context even after the shared deadline or SIGTERM.
 	defer func() {
+		status.finish()
 		advance := parent.Err() == nil && ctx.Err() == context.DeadlineExceeded
-		sum.Failed += finalizeScheduledPairs(pairs, cfg.Pairs, images, *nextPair, advance, logger, 10*time.Second)
+		sum.Failed += finalizeScheduledPairs(pairs, cfg.Pairs, images, *nextPair, advance, logger, 10*time.Second-statusFinalTimeout)
 		sum.DurationMs = time.Since(startedAt).Milliseconds()
 		fields := Fields{
 			"processed": sum.Processed, "cached": sum.Cached, "deduped": sum.Deduped,
@@ -148,6 +155,7 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 				p.work, p.scan = work, scanCtx
 				p.cancel = func() { cancelScan(); lost(nil) }
 				lock.KeepAlive(lost)
+				status.add(p)
 				sum.PairsProcessed++
 				// Use the same destination lock as hlskeys. Retain the unwrap
 				// set through the final sweep when disabling encryption.
@@ -271,7 +279,9 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 				continue
 			}
 			p.lastAttempted = source.Key
+			status.begin(p.args, source.Key)
 			outcome, err := processWithTimeout(p.work, cfg, p.args, source, process)
+			status.end()
 			if parent.Err() != nil {
 				break
 			} // interruption is not a bad source
