@@ -118,7 +118,7 @@ resource "aws_lambda_function" "encoder" {
   package_type  = "Image"
   image_uri     = "${aws_ecr_repository.encoder.repository_url}:${var.image_tag}"
   architectures = [var.architecture]
-  timeout       = 900 # Lambda's limit
+  timeout       = 1800 # the most Lambda allows on demand
   memory_size   = var.memory_mb
 
   ephemeral_storage {

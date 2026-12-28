@@ -14,7 +14,7 @@ that only has cron. How the two work together is in
 | | [Cloudflare](#cloudflare) | [AWS Lambda](#aws-lambda) | [Azure Spot](#azure-spot) |
 | --- | --- | --- | --- |
 | **Fits** | Most videos, with the least setup | Short videos | Long videos and large batches |
-| **Longest encode** | 6 hours | **15 minutes** | 24 hours (the host's own limit) |
+| **Longest encode** | 6 hours | **30 minutes** | 24 hours (the host's own limit) |
 | **Disk for source and output** | 20 GB as configured, 40 GB at most | 10 GB | The machine's local disk |
 | **CPU** | 4 vCPU as configured, 8 at most | 6 vCPU | 8 vCPU as configured |
 | **Start from idle** | Seconds | Seconds | 10 to 15 minutes |
@@ -25,7 +25,7 @@ that only has cron. How the two work together is in
 Cloudflare uses its own tool because its Terraform provider has no resource for
 containers.
 
-Measure before choosing Lambda: a video that needs more than 15 minutes wastes
+Measure before choosing Lambda: a video that needs more than 30 minutes wastes
 the attempt, and then the host has to encode it.
 
 ## 2. Prepare
@@ -110,7 +110,7 @@ terraform output -raw host_env       # settings for the host; contains a secret
 Add to those settings:
 
 ```sh
-CLOUD_ENCODE_TIMEOUT_SECONDS=1800        # 15 minutes, plus time to start
+CLOUD_ENCODE_TIMEOUT_SECONDS=2700        # 30 minutes, plus time to start
 CLOUD_ENCODE_MAX_SOURCE_BYTES=2000000000 # lower it if encodes reach the time limit
 ```
 
