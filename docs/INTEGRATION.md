@@ -362,6 +362,7 @@ GET <destination>/status/transcoder.json     (status/imagehasher.json for the im
   "updatedAt": "2026-06-01T10:41:02.123Z",
   "passStartedAt": "2026-06-01T10:38:40.004Z",
   "sweepSeconds": 900,
+  "maxAttempts": 3,
   "current": {
     "sourceKey": "uploads/2026/wedding.mp4",
     "startedAt": "2026-06-01T10:38:52.310Z"
@@ -375,6 +376,9 @@ GET <destination>/status/transcoder.json     (status/imagehasher.json for the im
   worker. An `idle` file older than that, with a few minutes to spare, means the
   worker is not running. The field is absent under cron: compare with your own
   schedule instead.
+- `maxAttempts` is `TOMBSTONE_MAX_ATTEMPTS`: a failure record with that many
+  `attempts` and this `encoderVersion` is not tried again. An older version's
+  failure is, once.
 - `current` is the source being encoded on this host, or absent. It never names a
   source encoding in the cloud, and with several bucket pairs it never names
   another pair's source.

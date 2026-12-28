@@ -37,6 +37,9 @@ type WorkerStatus struct {
 	// SweepSeconds is the longest wait between two passes of a long-running
 	// worker. It is absent under cron, where the schedule is not known here.
 	SweepSeconds int `json:"sweepSeconds,omitempty"`
+	// MaxAttempts is how often a source may fail before it is left alone
+	// (TOMBSTONE_MAX_ATTEMPTS), absent when failures are not recorded.
+	MaxAttempts int `json:"maxAttempts,omitempty"`
 	// Current is the source being processed. Sources that need no work pass
 	// too quickly to be shown.
 	Current *CurrentSource `json:"current,omitempty"`
@@ -63,6 +66,7 @@ type statusTarget struct {
 type statusReporter struct {
 	key       string
 	sweep     int
+	attempts  int
 	startedAt string
 	interval  time.Duration
 
@@ -78,14 +82,14 @@ type statusReporter struct {
 
 // startStatusReporter looks for something to write every interval, and writes
 // an unchanged status again after four of them.
-func startStatusReporter(parent context.Context, images bool, sweepSeconds int, interval time.Duration) *statusReporter {
+func startStatusReporter(parent context.Context, images bool, sweepSeconds, maxAttempts int, interval time.Duration) *statusReporter {
 	key := TranscoderStatusKey
 	if images {
 		key = ImageHasherStatusKey
 	}
 	ctx, stop := context.WithCancel(parent)
 	r := &statusReporter{
-		key: key, sweep: sweepSeconds, startedAt: nowISO(), interval: interval,
+		key: key, sweep: sweepSeconds, attempts: maxAttempts, startedAt: nowISO(), interval: interval,
 		stop: stop, done: make(chan struct{}),
 	}
 	go func() {
@@ -164,7 +168,7 @@ func (r *statusReporter) write(parent context.Context, state string, timeout tim
 		writes.Go(func() {
 			err := putJSONObject(ctx, t.client, t.bucket, r.key, WorkerStatus{
 				Version: workerStatusVersion, State: state, EncoderVersion: Version,
-				UpdatedAt: nowISO(), PassStartedAt: r.startedAt, SweepSeconds: r.sweep, Current: mine,
+				UpdatedAt: nowISO(), PassStartedAt: r.startedAt, SweepSeconds: r.sweep, MaxAttempts: r.attempts, Current: mine,
 			})
 			if err != nil {
 				if parent.Err() == nil {

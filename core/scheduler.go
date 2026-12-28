@@ -79,7 +79,11 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 	if !images && cfg.Trickplay && cfg.TrickplayBackfill && cfg.TrickplayBackfillMaxPerRun > 0 {
 		previews = newTrickplayBackfill(cfg.TrickplayBackfillMaxPerRun)
 	}
-	status := startStatusReporter(parent, images, opts.SweepSeconds, cmp.Or(opts.statusInterval, defaultStatusInterval))
+	maxAttempts := 0
+	if cfg.ErrorTombstones {
+		maxAttempts = cfg.TombstoneMaxAttempts
+	}
+	status := startStatusReporter(parent, images, opts.SweepSeconds, maxAttempts, cmp.Or(opts.statusInterval, defaultStatusInterval))
 	// Cleanup must have a live context even after the shared deadline or SIGTERM.
 	defer func() {
 		status.finish()

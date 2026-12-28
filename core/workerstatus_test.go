@@ -39,6 +39,7 @@ func waitForStatus(t *testing.T, f *schedulerS3, path string, ok func(*WorkerSta
 func TestWorkerStatusReportsSourceThenIdle(t *testing.T) {
 	opts, f := schedulerFixture(t)
 	opts.statusInterval, opts.SweepSeconds = 10*time.Millisecond, 300
+	opts.Config.ErrorTombstones, opts.Config.TombstoneMaxAttempts = true, 3
 	f.objects["source-a"], f.objects["source-b"] = []string{"videos/a.mp4"}, []string{"videos/b.mp4"}
 	next := 0
 	runScheduled(context.Background(), opts, &next, func(_ context.Context, a pairArgs, _ SourceObject) (processOutcome, error) {
@@ -46,7 +47,7 @@ func TestWorkerStatusReportsSourceThenIdle(t *testing.T) {
 			return outcomeCached, nil
 		}
 		s := waitForStatus(t, f, "dest-b/"+TranscoderStatusKey, func(s *WorkerStatus) bool { return s.Current != nil })
-		if s.State != "running" || s.Current.SourceKey != "videos/b.mp4" || s.SweepSeconds != 300 || s.Version != 1 {
+		if s.State != "running" || s.Current.SourceKey != "videos/b.mp4" || s.SweepSeconds != 300 || s.MaxAttempts != 3 || s.Version != 1 {
 			t.Errorf("status during an encode = %+v", s)
 		}
 		// It is renewed while the encode shows no other sign of life.
@@ -84,7 +85,7 @@ func TestWorkerStatusIsIdleAfterInterruption(t *testing.T) {
 func TestWorkerStatusLeavesALostPairAlone(t *testing.T) {
 	opts, f := schedulerFixture(t)
 	lost, lose := context.WithCancelCause(context.Background())
-	r := startStatusReporter(context.Background(), false, 0, time.Hour)
+	r := startStatusReporter(context.Background(), false, 0, 0, time.Hour)
 	r.add(&scheduledPair{work: lost, args: pairArgs{
 		pair: opts.Config.Pairs[0], destClient: NewS3Client(opts.Config.Pairs[0].Dest), logger: opts.Logger,
 	}})
