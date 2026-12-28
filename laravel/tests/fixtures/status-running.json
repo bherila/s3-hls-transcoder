@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "state": "running",
+  "encoderVersion": "0.3.0",
+  "updatedAt": "2026-06-01T10:00:00.123Z",
+  "passStartedAt": "2026-06-01T09:58:00.123Z",
+  "sweepSeconds": 900,
+  "maxAttempts": 3,
+  "current": {
+    "sourceKey": "uploads/2026/wedding.mp4",
+    "startedAt": "2026-06-01T09:59:00.123Z"
+  }
+}

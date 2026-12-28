@@ -21,6 +21,15 @@ Some tests need external binaries and skip when they are missing, unless the mat
 | `core/imageborder_test.go` (with a fake PDQ hasher) | `ImageMagick` | `REQUIRE_IMAGEMAGICK` |
 | `core/pdq_test.go` (uses a fake hasher on PATH)     | none          |                       |
 
+The Laravel package has its own tests, which need PHP 8.5 and Composer:
+
+```bash
+composer update
+composer validate --strict --no-check-lock
+composer lint
+composer test
+```
+
 ## What is covered
 
 All tests live in `core/` next to the code. No live buckets are used: S3 behaviour runs against a local S3 HTTP fake.
@@ -36,6 +45,8 @@ All tests live in `core/` next to the code. No live buckets are used: S3 behavio
 - **Cloud encoding** (`cloudjob_test.go`): dispatch, encode and publish end to end, clear and encrypted; every fallback to the host; the job limit and draining; withdrawn sources; identical bytes in two jobs; a crash between publishing steps; result validation; a job restarted after its machine was taken, with and without a warning; a host that can't encode; cron runs that publish their own encodes; the encoder's HTTP server and Lambda handler.
 - **Starting cloud jobs** (`clouddispatch_test.go`): the calls to AWS Lambda, AWS Batch and Azure Batch, against local servers.
 - **`deploy/`**: `terraform test` in `aws-lambda`, `aws-batch` and `azure-batch` with made-up provider answers, and `node --test deploy/cloudflare/worker.test.mjs`. None needs a cloud account, and none proves that a provider accepts the result.
+- **Records the Laravel package reads** (`laravelfixtures_test.go`): the files in `laravel/tests/fixtures` are what the worker writes. After an intended change, run it with `UPDATE_FIXTURES=1` and then the package's tests.
+- **`laravel/`** (`laravel/tests`): the rules on those records, reading and refusing storage, one read for many pages, retries and wakes.
 - **Trigger loop**: one-shot, poll, and wake modes (`serve_test.go`).
 
 ## Adding new tests

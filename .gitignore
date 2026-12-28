@@ -1,4 +1,6 @@
-# Dependencies
+# Dependencies: Composer's (laravel/). Not a root vendor/, which Go would read.
+laravel/vendor/
+composer.lock
 
 # Build outputs
 dist/

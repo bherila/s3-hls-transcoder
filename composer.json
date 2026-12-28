@@ -1,0 +1,45 @@
+{
+    "name": "bherila/hls-transcoder-laravel",
+    "description": "Read what s3-hls-transcoder is doing, wake it and retry failed videos from a Laravel application.",
+    "type": "library",
+    "license": "MIT",
+    "homepage": "https://github.com/bherila/s3-hls-transcoder",
+    "support": {
+        "issues": "https://github.com/bherila/s3-hls-transcoder/issues",
+        "source": "https://github.com/bherila/s3-hls-transcoder"
+    },
+    "require": {
+        "php": "^8.5",
+        "laravel/framework": "^13.0",
+        "league/flysystem": "^3.25"
+    },
+    "require-dev": {
+        "laravel/pint": "^1.33.0",
+        "orchestra/testbench": "^11.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "BWH\\HlsTranscoder\\": "laravel/src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "BWH\\HlsTranscoder\\Tests\\": "laravel/tests/"
+        }
+    },
+    "scripts": {
+        "test": "phpunit -c laravel/phpunit.xml",
+        "lint": "pint --test laravel"
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "BWH\\HlsTranscoder\\HlsTranscoderServiceProvider"
+            ]
+        }
+    },
+    "config": {
+        "sort-packages": true,
+        "vendor-dir": "laravel/vendor"
+    }
+}

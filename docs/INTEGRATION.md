@@ -296,7 +296,8 @@ same, so an app can flag a re-upload or a re-encode of a video it already has:
 ## 3. Processing, ready, and failed
 
 The transcoder has no callback and no queue you can inspect. State is derived
-from objects in the destination bucket:
+from objects in the destination bucket. A Laravel application can use
+[`bherila/hls-transcoder-laravel`](../laravel/README.md), which reads them:
 
 | State          | How to detect it                                                                                                            |
 | -------------- | --------------------------------------------------------------------------------------------------------------------------- |

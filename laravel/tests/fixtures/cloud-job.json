@@ -1,0 +1,22 @@
+{
+  "id": "0123456789abcdef0123456789abcdef",
+  "nonce": "nonce",
+  "sourceBucket": "source",
+  "sourceEndpoint": "https://s3.example.test",
+  "sourceKey": "uploads/2026/wedding.mp4",
+  "sourceEtag": "etag",
+  "sourceSize": 4096,
+  "encoderVersion": "0.3.0",
+  "settings": {
+    "ladder": null,
+    "autoCrop": "",
+    "trickplay": false,
+    "trickplayIntervalSeconds": 0,
+    "sceneAnalysis": false,
+    "sceneThreshold": 0,
+    "sceneThumbnailThreshold": 0,
+    "maxSourceDurationSeconds": 0
+  },
+  "dispatchedAt": "2026-06-01T09:55:00.123Z",
+  "expiresAt": "2026-06-01T11:00:00.123Z"
+}

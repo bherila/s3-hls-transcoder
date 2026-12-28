@@ -17,9 +17,12 @@ Project: HLS video transcoder for S3-compatible buckets. Read **[PLAN.md](./PLAN
 core/   ← all real logic (config, locks, scan, mappings, ffmpeg/image pipelines, Serve loop)
 cmd/    ← worker entrypoints: transcoder, cloudencoder, framegrabber, imagehasher
 deploy/ ← cloud encoding on Cloudflare, AWS and Azure: runbook, Terraform, Worker
+laravel/ ← Composer package for applications: reads status, failures and cloud jobs, wakes, retries
 ```
 
 There was a TypeScript implementation (Lambda / Cloudflare Containers / local cron); it was removed on 2026-12-07 because only the Go workers ran in production. Do not reintroduce a second implementation. Cloud encoding (`cmd/cloudencoder`) runs the same Go code from the same image: it only encodes, and the transcoder on the host remains the only writer of locks, indexes, mappings and tombstones. Providers differ only in how a job is started (`core/clouddispatch.go`) and in `deploy/`; keep it that way. `deploy/cloudflare/worker.js` is the one piece of JavaScript, because Cloudflare starts containers only from a Worker. See `docs/CLOUD_ENCODING.md`.
+
+`laravel/` is not a second implementation: it never encodes, locks or writes anything but the deletion of a failure record. `composer.json` is at the root because Composer installs a repository from there, and its `vendor-dir` is `laravel/vendor` because Go would read a root `vendor/`. Pages, tables and access rules stay in the applications. `core/laravelfixtures_test.go` fails when a record the package reads changes. A new top-level file goes into `.gitattributes` unless the package needs it.
 
 ## Bucket conventions
 
@@ -65,5 +68,6 @@ H.264 Main + AAC. Default rungs: 360p / 480p / 720p / 1080p, named for their **s
 - Behavioral contract: [SPEC.md](./SPEC.md)
 - App-integrator contract (what a consuming app must do): [docs/INTEGRATION.md](./docs/INTEGRATION.md)
 - Testing guide (how to run, mock strategy, what's covered): [TESTING.md](./TESTING.md)
+- Laravel package: [laravel/README.md](./laravel/README.md)
 - Deferred features: [FUTURE.md](./FUTURE.md)
 - Running a worker: [README.md](./README.md) and the Dockerfiles
