@@ -70,12 +70,8 @@ func probeLimitedSource(ctx context.Context, path string, maxSeconds int) (*Prob
 	if err != nil {
 		return nil, err
 	}
-	probe.LongestSeconds = probe.DurationSeconds
-	if timestampsAreAbsolute(probe.Container) {
-		if exceedsSourceLimit(seconds-timelineSlackSeconds, maxSeconds) {
-			return nil, sourceTooLong(seconds, maxSeconds)
-		}
-		probe.LongestSeconds = math.Max(probe.LongestSeconds, seconds)
+	if timestampsAreAbsolute(probe.Container) && exceedsSourceLimit(seconds-timelineSlackSeconds, maxSeconds) {
+		return nil, sourceTooLong(seconds, maxSeconds)
 	}
 	if seconds <= 0 {
 		seconds = probe.DurationSeconds
@@ -182,11 +178,20 @@ func outputFrameRateLimit(frames int, seconds float64) float64 {
 	return max(limit, 2*float64(frames)/seconds)
 }
 
-// checkEncodedLength refuses an encode that was stopped by the source limit
-// although nothing known beforehand said the source was that long: publishing
-// it would silently drop the rest of the video.
-func checkEncodedLength(outputDir, rung string, longestSeconds float64, maxSeconds int) error {
-	if maxSeconds <= 0 || longestSeconds >= float64(maxSeconds-1) {
+// encodeReadLimit is where an encode stops reading a source: past everything the
+// limit allows, so that reaching it can only mean the source is too long.
+func encodeReadLimit(maxSeconds int) int {
+	if maxSeconds <= 0 {
+		return 0
+	}
+	return maxSeconds + 2*timelineSlackSeconds
+}
+
+// checkEncodedLength refuses an encode that ran past the source limit although
+// nothing known beforehand said the source was that long: encodeReadLimit cut
+// it, and publishing it would silently drop the rest of the video.
+func checkEncodedLength(outputDir, rung string, maxSeconds int) error {
+	if maxSeconds <= 0 {
 		return nil
 	}
 	playlist, err := os.ReadFile(filepath.Join(outputDir, rung, "index.m3u8"))
@@ -197,8 +202,8 @@ func checkEncodedLength(outputDir, rung string, longestSeconds float64, maxSecon
 	for _, s := range parseMediaPlaylist(playlist).segments {
 		encoded += s.duration
 	}
-	if encoded >= float64(maxSeconds-1) {
-		return fmt.Errorf("source is too long: it runs past MAX_SOURCE_DURATION_SECONDS (%d) although it reports %.0f seconds", maxSeconds, longestSeconds)
+	if exceedsSourceLimit(encoded-timelineSlackSeconds, maxSeconds) {
+		return fmt.Errorf("source is too long: it runs past MAX_SOURCE_DURATION_SECONDS (%d), whatever length it reports", maxSeconds)
 	}
 	return nil
 }

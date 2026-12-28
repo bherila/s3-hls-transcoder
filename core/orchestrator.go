@@ -264,7 +264,7 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (proces
 	if err := TranscodeToHLS(ctx, TranscodeOptions{Input: localSource, OutputDir: outputDir, Ladder: ladder, HasAudio: probe.HasAudio, Crop: crop, ToneMapTransfer: toneMap, ConvertToYUV420: probe.NeedsYUV420(), MaxDurationSeconds: maxSeconds, MaxFrameRate: probe.MaxFrameRate}); err != nil {
 		return 0, err
 	}
-	if err := checkEncodedLength(outputDir, ladder[0].Name, probe.LongestSeconds, maxSeconds); err != nil {
+	if err := checkEncodedLength(outputDir, ladder[0].Name, maxSeconds); err != nil {
 		return 0, err
 	}
 

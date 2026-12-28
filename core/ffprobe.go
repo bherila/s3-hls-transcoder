@@ -32,15 +32,13 @@ type ProbeResult struct {
 	DurationSeconds float64
 	// Container is ffprobe's demuxer name ("mov,mp4,m4a,3gp,3g2,mj2").
 	Container string
-	// LongestSeconds is the longer of DurationSeconds and what the video's own
-	// timestamps span, and MaxFrameRate the highest rate to encode at. Set by
-	// probeLimitedSource only.
-	LongestSeconds float64
-	MaxFrameRate   float64
-	BitrateKbps    *int
-	VideoCodec     string
-	AudioCodec     string
-	HasAudio       bool
+	// MaxFrameRate is the highest rate to encode at. Set by probeLimitedSource
+	// only.
+	MaxFrameRate float64
+	BitrateKbps  *int
+	VideoCodec   string
+	AudioCodec   string
+	HasAudio     bool
 	// FrameRate is the video stream's frame rate as "num/den", or "" if unknown.
 	FrameRate string
 	// ColorTransfer, ColorPrimaries and ColorSpace are ffprobe's colour tags

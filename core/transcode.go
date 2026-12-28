@@ -33,7 +33,8 @@ type TranscodeOptions struct {
 	// ConvertToYUV420 converts a source that is not 8-bit 4:2:0 (10-bit,
 	// 4:2:2) for H.264 Main before the split. Tone mapping does this itself.
 	ConvertToYUV420 bool
-	// MaxDurationSeconds stops reading the source there (0 is unlimited).
+	// MaxDurationSeconds is the longest source allowed (0 is unlimited). Reading
+	// stops a little after it: see encodeReadLimit and checkEncodedLength.
 	MaxDurationSeconds int
 	// MaxFrameRate bounds the constant rate ffmpeg chooses for the output (see
 	// outputFrameRateLimit); 0 leaves it unbounded.
@@ -123,7 +124,7 @@ func buildHLSArgs(opts TranscodeOptions) []string {
 	}
 	filterComplex := splitClause + ";" + scaleClauses
 
-	args := append([]string{"-y"}, sourceInput(opts.Input, opts.MaxDurationSeconds)...)
+	args := append([]string{"-y"}, sourceInput(opts.Input, encodeReadLimit(opts.MaxDurationSeconds))...)
 	args = append(args, "-filter_complex", filterComplex)
 	if opts.MaxFrameRate > 0 {
 		args = append(args, "-fpsmax", strconv.FormatFloat(opts.MaxFrameRate, 'f', 3, 64))

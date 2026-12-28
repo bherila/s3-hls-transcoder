@@ -151,7 +151,7 @@ func TestSourceLengthIsCheckedBeforeWork(t *testing.T) {
 		if err != nil && !strings.Contains(err.Error(), "MAX_SOURCE_DURATION_SECONDS") {
 			t.Errorf("%s: unclear error %v", c.name, err)
 		}
-		if err == nil && (probe.MaxFrameRate != 240 || probe.LongestSeconds < 3.9) {
+		if err == nil && probe.MaxFrameRate != 240 {
 			t.Errorf("%s: probe = %+v", c.name, probe)
 		}
 	}
@@ -197,19 +197,27 @@ func TestEncodeStopsAtTheLimitAndIsNotPublishedCutOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	joined := filepath.Join(dir, "joined.ts")
-	if err := os.WriteFile(joined, []byte(strings.Repeat(string(body), 5)), 0o644); err != nil {
+	if err := os.WriteFile(joined, []byte(strings.Repeat(string(body), 10)), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	out, probe := encodeClip(t, joined, 8)
-	if n := len(frameTimes(t, filepath.Join(out, firstRung(t, out), "index.m3u8"))); n < 180 || n > 8*24+2 {
-		t.Errorf("encoded %d frames, want about 8 seconds of 24 fps", n)
+	// It reports the four seconds of its last part. That may be well under the
+	// limit or just reach it: neither says where the recording ends.
+	for _, limit := range []int{8, 4} {
+		out, probe := encodeClip(t, joined, limit)
+		if probe.DurationSeconds < 3.5 || probe.DurationSeconds > 4.5 {
+			t.Fatalf("the joined recording reports %g seconds, want about 4", probe.DurationSeconds)
+		}
+		stop := encodeReadLimit(limit)
+		if n := len(frameTimes(t, filepath.Join(out, firstRung(t, out), "index.m3u8"))); n < (stop-1)*24 || n > stop*24+2 {
+			t.Errorf("encoded %d frames, want about %d seconds of 24 fps", n, stop)
+		}
+		if err := checkEncodedLength(out, firstRung(t, out), limit); err == nil || !strings.Contains(err.Error(), "MAX_SOURCE_DURATION_SECONDS") {
+			t.Errorf("limit %d: a cut-off encode was accepted: %v", limit, err)
+		}
 	}
-	if err := checkEncodedLength(out, firstRung(t, out), probe.LongestSeconds, 8); err == nil || !strings.Contains(err.Error(), "MAX_SOURCE_DURATION_SECONDS") {
-		t.Errorf("a cut-off encode was accepted: %v", err)
-	}
-	out, probe = encodeClip(t, joined, 60)
-	if err := checkEncodedLength(out, firstRung(t, out), probe.LongestSeconds, 60); err != nil {
+	out, _ := encodeClip(t, joined, 60)
+	if err := checkEncodedLength(out, firstRung(t, out), 60); err != nil {
 		t.Errorf("a complete encode was refused: %v", err)
 	}
 }
