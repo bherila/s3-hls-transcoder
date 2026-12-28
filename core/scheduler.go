@@ -92,6 +92,9 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 		if anyExclusion(cfg.Pairs) {
 			fields["excluded"] = sum.Excluded
 		}
+		if cfg.CloudEncode != nil {
+			fields["dispatched"], fields["pending"] = sum.Dispatched, sum.Pending
+		}
 		logger.Info("run complete", fields)
 	}()
 	start := 0
@@ -114,12 +117,9 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 			*nextPair = (i + 1) % len(pairs)
 			if p.next == nil {
 				pair := cfg.Pairs[i]
-				name := pair.Name
-				if name == "" {
-					name = fmt.Sprintf("pair-%d", i)
-				}
+				name := pairName(pair, i)
 				p.args = pairArgs{
-					pair: pair, cfg: cfg,
+					pair: pair, name: name, cfg: cfg,
 					logger:       logger.WithFields(Fields{"tenant": name, "pairIndex": i}),
 					sourceClient: NewS3Client(pair.Source), destClient: NewS3Client(pair.Dest),
 					lockTTLSeconds: ComputeLockTTLSeconds(cfg.MaxRuntimeSeconds, cfg.LockTTLMultiplier),
@@ -199,6 +199,23 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 					}
 					p.args.excluded = excluded
 					p.args.logger.Info("source exclusion markers listed", Fields{"excludePrefix": pair.Source.ExcludePrefix, "excluded": len(excluded)})
+				}
+				// Publish what the cloud encoder finished before looking for
+				// new sources. If its jobs cannot be read, this pass must not
+				// guess: it would encode the same videos a second time.
+				if !images && cfg.CloudEncode != nil {
+					cloud, err := openCloudQueue(p.scan, p.args, &sum)
+					if err != nil {
+						if ctx.Err() == nil {
+							sum.Failed++
+							p.args.logger.Error("failed to settle cloud encoding jobs; skipping pair this pass", Fields{"error": err.Error()})
+						}
+						stopScheduledPair(p)
+						p.done = true
+						remaining--
+						continue
+					}
+					p.args.cloud = cloud
 				}
 				scan := ScanOptions{Prefix: pair.Source.Prefix, StartAfter: resume}
 				if images {
@@ -293,6 +310,10 @@ func runScheduled(parent context.Context, opts OrchestratorOptions, nextPair *in
 				sum.Busy++
 			case outcomeTombstoned:
 				sum.Errored++
+			case outcomeDispatched:
+				sum.Dispatched++
+			case outcomePending:
+				sum.Pending++
 			}
 		}
 	}
@@ -367,6 +388,11 @@ func finalizeScheduledPairs(pairs []scheduledPair, configured []BucketPair, imag
 		cancel()
 	}
 	return failed
+}
+
+// pairName is the pair's label in logs, hlskeys --pair and cloud encoding jobs.
+func pairName(pair BucketPair, index int) string {
+	return firstNonEmpty(pair.Name, fmt.Sprintf("pair-%d", index))
 }
 
 func stopScheduledPair(p *scheduledPair) {

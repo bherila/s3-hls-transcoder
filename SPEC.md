@@ -59,9 +59,10 @@ Source-vs-source and dest-vs-dest sharing _is_ allowed.
 │       └── .processing                             ← per-video lease (transient)
 ├── mappings/
 │   └── <source-key-verbatim>.json                  ← source → contentId pointer
-└── fingerprints/
-    ├── index.json                                  ← perceptual lookup index
-    └── <contentId>.bin                             ← raw fingerprint bytes
+├── fingerprints/
+│   ├── index.json                                  ← perceptual lookup index
+│   └── <contentId>.bin                             ← raw fingerprint bytes
+└── cloud-jobs/<id>/                                ← open cloud encodes (transient, private)
 ```
 
 Key invariants:
@@ -116,6 +117,7 @@ Strict sequence. Steps numbered for cross-reference; side effects called out exp
       - Held but stale (past TTL) → DELETE and re-PUT atomically; if a third worker beat us, return.
    2. **Scan source bucket** with pagination. If the pair has an exclude prefix, its exclusion markers are listed first (§1.1a); a failure there skips the rest of this pair for the pass, cleanup included. For each video key, in listing order (an excluded key is skipped and counted as `excluded`):
       1. **Mapping cache check.** GET `<dest>/mappings/<source-key>.json`. If it exists with matching `sourceEtag` AND `sourceSize` → skip (counted as `cached`) — unless `REENCODE_BELOW_VERSION` is set and the mapping's `encoderVersion` is older, in which case the source is probed via a presigned URL and either restamped (output already correct: layout right, and not an HDR source that lacks tone mapping) or re-encoded (step 3 is then skipped for it). See PLAN.md "Re-encoding outputs from older encoders". _(Go worker only.)_ With `AUTO_CROP_BACKFILL=true`, a hit whose mapping lacks the current AUTO_CROP stamp is checked for black bars instead (§6c) and re-encoded only if it needs cropping.
+      1a. **Cloud encoding** (only with `CLOUD_ENCODE_URL`, and not for a re-encode): the source is sent to a cloud encoder (counted as `dispatched`) or waits for one (`pending`), and the steps below do not run on the host. After one failed cloud attempt they do. Finished cloud encodes are published at the start of the pair's next pass, before its scan. See [docs/CLOUD_ENCODING.md](./docs/CLOUD_ENCODING.md).
       2. **Stream-and-hash.** Single GET of source bytes; in parallel compute SHA-256 of bytes and write to a temp file.
       3. **Byte-hash dedup.** If `<dest>/by-id/sha256:<hash>/master.m3u8` exists → write mapping pointing at it (counted as `deduped`); skip transcode.
       4. **Acquire per-video lease** at `<dest>/by-id/sha256:<hash>/.processing` via conditional PUT.
@@ -137,7 +139,7 @@ Strict sequence. Steps numbered for cross-reference; side effects called out exp
    4. **Scene backfill** (Go worker, only if `SCENE_BACKFILL=true`), after every pair's sweep and while the pair locks are still held: see §6a.
    5. **Release global lock** (DELETE `.transcoder.lock`).
 
-3. After all pairs complete, return a summary `{ processed, cached, deduped, busy, failed, durationMs }` (plus `excluded` when exclusion markers are configured).
+3. After all pairs complete, return a summary `{ processed, cached, deduped, busy, failed, durationMs }` (plus `excluded` when exclusion markers are configured, and `dispatched` and `pending` with cloud encoding).
 
 ### 4.1 Budget exit
 

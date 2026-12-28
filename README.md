@@ -84,4 +84,5 @@ For ongoing operation, run the published Docker image ([`Dockerfile`](./Dockerfi
 | Read the behavioral specification               | [SPEC.md](./SPEC.md)                           |
 | See deferred features                           | [FUTURE.md](./FUTURE.md)                       |
 | Run one worker for several independent apps     | [docs/MULTI_TENANT.md](./docs/MULTI_TENANT.md) |
+| Encode new videos in a cloud (off by default)   | [docs/CLOUD_ENCODING.md](./docs/CLOUD_ENCODING.md) |
 | Test and CI                                     | [TESTING.md](./TESTING.md)                     |

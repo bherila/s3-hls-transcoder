@@ -6,7 +6,7 @@ Project: HLS video transcoder for S3-compatible buckets. Read **[PLAN.md](./PLAN
 
 ## Stack
 
-- Go 1.27+. All logic is in `core/`; `cmd/` holds the thin worker entrypoints (`transcoder`, `framegrabber`, `imagehasher`).
+- Go 1.27+. All logic is in `core/`; `cmd/` holds the thin worker entrypoints (`transcoder`, `cloudencoder`, `framegrabber`, `imagehasher`).
 - ffmpeg as a native binary, spawned directly. ImageMagick and the PDQ hasher for images.
 - AWS SDK for Go v2 for both source and destination — works against R2, S3, MinIO.
 - Standard `testing` package. `gofmt`, `go vet` and `go test ./... -race` must pass.
@@ -15,10 +15,10 @@ Project: HLS video transcoder for S3-compatible buckets. Read **[PLAN.md](./PLAN
 
 ```
 core/   ← all real logic (config, locks, scan, mappings, ffmpeg/image pipelines, Serve loop)
-cmd/    ← worker entrypoints: transcoder, framegrabber, imagehasher
+cmd/    ← worker entrypoints: transcoder, cloudencoder, framegrabber, imagehasher
 ```
 
-There was a TypeScript implementation (Lambda / Cloudflare Containers / local cron); it was removed on 2026-12-07 because only the Go workers ran in production. Do not reintroduce a second implementation.
+There was a TypeScript implementation (Lambda / Cloudflare Containers / local cron); it was removed on 2026-12-07 because only the Go workers ran in production. Do not reintroduce a second implementation. Cloud encoding (`cmd/cloudencoder`) runs the same Go code from the same image: it only encodes, and the transcoder on the host remains the only writer of locks, indexes, mappings and tombstones. See `docs/CLOUD_ENCODING.md`.
 
 ## Bucket conventions
 

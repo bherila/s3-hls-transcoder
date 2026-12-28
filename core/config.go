@@ -98,6 +98,9 @@ type Config struct {
 	AutoCropBackfill bool
 	LogLevel         LogLevel
 	Platform         Platform
+	// CloudEncode, when set, sends new sources to a cloud encoder instead of
+	// encoding them on this host (see cloudjob.go).
+	CloudEncode *CloudEncodeConfig
 	// Warnings are non-fatal configuration findings, logged by the
 	// entrypoint once its logger exists.
 	Warnings []string
@@ -230,7 +233,13 @@ func loadConfig(platform Platform, destinationOnly bool) (*Config, error) {
 		}
 	}
 
+	cloudEncode, err := loadCloudEncode()
+	if err != nil {
+		return nil, err
+	}
+
 	return &Config{
+		CloudEncode:             cloudEncode,
 		Pairs:                   pairs,
 		Ladder:                  ladder,
 		MaxRuntimeSeconds:       maxRuntime,

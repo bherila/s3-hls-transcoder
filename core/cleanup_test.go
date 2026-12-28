@@ -189,6 +189,12 @@ func (f *cleanupS3Fake) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPut:
 		body, _ := io.ReadAll(r.Body)
 		f.mu.Lock()
+		current, exists := f.objects[bucket+"/"+key]
+		if match := r.Header.Get("If-Match"); (exists && r.Header.Get("If-None-Match") == "*") || (match != "" && match != etagFor(current)) {
+			f.mu.Unlock()
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
 		f.objects[bucket+"/"+key] = body
 		if f.modified == nil {
 			f.modified = map[string]time.Time{}

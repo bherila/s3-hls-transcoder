@@ -6,13 +6,13 @@ Self-hosted video transcoder. Scans an S3-compatible source bucket and produces 
 
 ## Architecture
 
-A Go library (`core/`) plus three thin worker entrypoints (`cmd/transcoder`, `cmd/framegrabber`, `cmd/imagehasher`). A TypeScript implementation for AWS Lambda and Cloudflare Containers existed until 2026-12-07 and was removed because only the Go workers ran in production.
+A Go library (`core/`) plus thin worker entrypoints (`cmd/transcoder`, `cmd/cloudencoder`, `cmd/framegrabber`, `cmd/imagehasher`). A TypeScript implementation for AWS Lambda and Cloudflare Containers existed until 2026-12-07 and was removed because only the Go workers ran in production.
 
 ```
 .
 ├── core/               # All the real work: config, locks, scan, mappings, ffmpeg and image pipelines
 ├── cmd/                # Worker entrypoints
-├── Dockerfile          # transcoder + framegrabber image
+├── Dockerfile          # transcoder + cloudencoder + framegrabber image
 ├── Dockerfile.imagehasher
 ├── PLAN.md  SPEC.md  TESTING.md  FUTURE.md  README.md
 └── docs/
@@ -108,6 +108,8 @@ videos_hls/
     index.json                      ← lookup index for similarity search
   refs/
     <id>.json                       ← reverse index: source keys pointing at <id>
+  cloud-jobs/
+    <id>/job.json, claim.json, result.json  ← open cloud encodes (docs/CLOUD_ENCODING.md)
 ```
 
 The `by-id/` directory + `<scheme>:<id>` content IDs leave room for future identifier types (e.g., `psig:` for stronger perceptual matches) without schema migration.
@@ -306,6 +308,10 @@ Each pair JSON object:
 | `ENCODE_TIMEOUT_SECONDS`      |    no    | `21600`              | Longest one source may take; it may outlast the budget (SPEC §4.1)            |
 | `LOCK_TTL_MULTIPLIER`         |    no    | `1.5`                | Lock TTL = `MAX_RUNTIME × this`                                               |
 | `BUDGET_MULTIPLIER`           |    no    | `0.75`               | Budget = `MAX_RUNTIME × this`                                                 |
+| `CLOUD_ENCODE_URL`            |    no    | —                    | Send new videos to a cloud encoder ([docs](docs/CLOUD_ENCODING.md))           |
+| `CLOUD_ENCODE_TOKEN`          | with URL | —                    | Bearer token for that URL                                                     |
+| `CLOUD_ENCODE_MAX_JOBS`       |    no    | `2`                  | Most unfinished cloud jobs per destination bucket                             |
+| `CLOUD_ENCODE_TIMEOUT_SECONDS` |   no    | `7200`               | How long a cloud job may take before the host encodes the video itself        |
 | `PERCEPTUAL_THRESHOLD`        |    no    | `0.95`               | Similarity score required to log an advisory perceptual match                 |
 | `PERCEPTUAL_DRY_RUN`          |    no    | `false`              | Retained for compatibility; perceptual matches are always non-destructive     |
 | `CLEANUP_DELETED_SOURCES`     |    no    | `false`              | If `true`, run a refcount-aware orphan-mapping GC pass each invocation        |
@@ -368,3 +374,4 @@ Go unit tests in `core/`, run with `go test ./... -race`; see [TESTING.md](./TES
 - **Conditional PUT (`If-None-Match: *`) for atomic locking.** Supported by R2 and modern S3. Removes the read-then-write race.
 - **Source bucket is read-only.** Never modified or deleted from. We only write to the destination bucket.
 - **Exclusion markers in the source bucket, not a deny-list in the destination.** An app that must keep a source but withdraw it (a moderation rejection under a retention rule) writes `<excludePrefix><sourceKey>.json` beside its uploads. The app already owns that bucket, so it needs no write access to the transcoder's; the transcoder stays read-only there; and the existing cleanup pass reclaims the output by treating the key as deleted, reusing its reference counting instead of adding a second deletion path. Markers are listed once per pass, and a failed listing skips the pair rather than guessing that nothing is excluded.
+- **Cloud encoders encode; the host publishes.** The fingerprint index, reverse references, HLS-encryption publishing and cleanup are read-modify-write and rely on one writer per destination. Splitting at that line lets encodes run in parallel anywhere without a new locking scheme, and a failed cloud attempt falls back to the same code on the host. The dispatch is one generic HTTP call, so no provider SDK enters this repository.

@@ -32,6 +32,10 @@ type RunSummary struct {
 	TrickplayBackfilled int `json:"trickplayBackfilled,omitempty"`
 	// Excluded counts sources skipped because an exclusion marker names them.
 	Excluded int `json:"excluded,omitempty"`
+	// Dispatched counts sources sent to the cloud encoder this run; Pending
+	// those waiting for it (CLOUD_ENCODE_URL).
+	Dispatched int `json:"dispatched,omitempty"`
+	Pending    int `json:"pending,omitempty"`
 }
 
 type processOutcome int
@@ -42,6 +46,8 @@ const (
 	outcomeCached
 	outcomeLeaseBusy
 	outcomeTombstoned
+	outcomeDispatched
+	outcomePending
 )
 
 // RunOnce runs one fair, globally serial sweep of the configured bucket pairs.
@@ -52,7 +58,9 @@ func RunOnce(ctx context.Context, opts OrchestratorOptions) RunSummary {
 }
 
 type pairArgs struct {
-	pair           BucketPair
+	pair BucketPair
+	// name is the pair's label: its configured name, or "pair-<index>".
+	name           string
 	cfg            *Config
 	logger         *Logger
 	sourceClient   *s3.Client
@@ -64,6 +72,8 @@ type pairArgs struct {
 	// excluded holds the source keys this pass's exclusion markers name
 	// (nil when the pair has no exclude prefix).
 	excluded map[string]bool
+	// cloud holds this pair's cloud encoding jobs (nil when it is off).
+	cloud *cloudQueue
 }
 
 func processSource(ctx context.Context, a pairArgs, source SourceObject) (outcome processOutcome, err error) {
@@ -125,6 +135,13 @@ func processSource(ctx context.Context, a pairArgs, source SourceObject) (outcom
 		if tomb.Blocks(source.ETag, source.Size, a.cfg.TombstoneMaxAttempts) {
 			a.logger.Info("skipping tombstoned source", Fields{"sourceKey": source.Key, "attempts": tomb.Attempts})
 			return outcomeTombstoned, nil
+		}
+	}
+
+	// A re-encode replaces an output that is live, and is always done here.
+	if a.cloud != nil && !reencode {
+		if outcome, handled, err := a.cloud.offer(ctx, a, source); handled || err != nil {
+			return outcome, err
 		}
 	}
 

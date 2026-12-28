@@ -31,6 +31,7 @@ All tests live in `core/` next to the code. No live buckets are used: S3 behavio
 - **Scanning, mappings, content IDs, exclusion markers, cleanup/refcounting, reference index**: `scanner_test.go`, `contentid_test.go`, `exclude_test.go`, `cleanup_test.go`, `refs_test.go`.
 - **ffmpeg pipeline**: real one- and multi-rendition transcodes validated against the published tree, ladder selection, fingerprints, scene analysis, frame grabbing (`ffmpeg_test.go`, `ladder_test.go`, `hlstree_test.go`, `fingerprint*_test.go`, `scenes_test.go`, `framegrabber_test.go`).
 - **Images**: PDQ hashing, border detection and the hash of the picture inside a border, and autocrop, including images that carry comments (`image_test.go`, `pdq_test.go`, `imageborder_test.go`, `autocrop*_test.go`).
+- **Cloud encoding** (`cloudjob_test.go`): dispatch, encode and publish end to end, clear and encrypted; every fallback to the host; the job limit and draining; withdrawn sources; identical bytes in two jobs; a crash between publishing steps; result validation; the encoder's HTTP server.
 - **Trigger loop**: one-shot, poll, and wake modes (`serve_test.go`).
 
 ## Adding new tests
