@@ -82,6 +82,35 @@ jobs:
           REQUIRE_FFMPEG: "1"
           REQUIRE_IMAGEMAGICK: "1"
 
+  # The Composer package in laravel/, whose composer.json is at the root.
+  laravel:
+    name: laravel (${{ matrix.dependencies || 'current' }})
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        dependencies: ["", "--prefer-lowest"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # v2
+        with:
+          php-version: "8.5"
+          extensions: mbstring, pdo_sqlite
+          coverage: none
+
+      - run: composer update --no-interaction --prefer-dist --prefer-stable ${{ matrix.dependencies }}
+      - run: composer validate --strict --no-check-lock
+      - run: composer lint
+      - run: composer test
+
+      - name: Check what Composer downloads
+        run: |
+          git archive HEAD | tar -t | grep -v '/$' | grep -vE '^(LICENSE|composer\.json|laravel/(README\.md|config/[^/]+|src/[^/]+))$' > extra || true
+          test ! -s extra || (echo "add these to .gitattributes:"; cat extra; exit 1)
+
   # What deploy/ sets up in a cloud, checked without any account.
   deploy:
     needs: changes

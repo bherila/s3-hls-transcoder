@@ -17,3 +17,6 @@ coverage
 PLAN.md
 FUTURE.md
 AGENTS.md
+laravel
+composer.json
+composer.lock

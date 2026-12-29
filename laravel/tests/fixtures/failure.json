@@ -1,0 +1,10 @@
+{
+  "sourceKey": "uploads/2026/wedding.mp4",
+  "sourceEtag": "etag",
+  "sourceSize": 4096,
+  "sourceLastModified": "2026-06-01T09:00:00.123Z",
+  "error": "ffprobe failed: moov atom not found",
+  "failedAt": "2026-06-01T09:59:00.123Z",
+  "attempts": 3,
+  "encoderVersion": "0.3.0"
+}

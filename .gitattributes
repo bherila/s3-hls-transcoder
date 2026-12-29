@@ -1,0 +1,24 @@
+# What `composer require bherila/hls-transcoder-laravel` downloads: composer.json,
+# LICENSE and laravel/ without its tests.
+/.claude export-ignore
+/.dockerignore export-ignore
+/.env.sample export-ignore
+/.gitattributes export-ignore
+/.github export-ignore
+/.gitignore export-ignore
+/AGENTS.md export-ignore
+/Dockerfile export-ignore
+/Dockerfile.imagehasher export-ignore
+/FUTURE.md export-ignore
+/PLAN.md export-ignore
+/README.md export-ignore
+/SPEC.md export-ignore
+/TESTING.md export-ignore
+/cmd export-ignore
+/core export-ignore
+/deploy export-ignore
+/docs export-ignore
+/go.mod export-ignore
+/go.sum export-ignore
+/laravel/phpunit.xml export-ignore
+/laravel/tests export-ignore

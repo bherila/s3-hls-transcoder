@@ -7,6 +7,7 @@ Self-hosted video transcoder. Watches an S3-compatible source bucket and produce
 - [`core/`](./core) — shared logic: configuration, locking, scanning, mappings, ffmpeg and image pipelines
 - [`cmd/`](./cmd) — the worker entrypoints
 - [`deploy/`](./deploy) — runbook and infrastructure for encoding in a cloud
+- [`laravel/`](./laravel) — `bherila/hls-transcoder-laravel`, for Laravel applications that show what the transcoder is doing
 
 ## Workers
 
